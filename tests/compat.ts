@@ -16,6 +16,7 @@ import {
 	POWERSHELL_UTF8_PREAMBLE,
 } from "../src/operations.ts";
 import { JobStore } from "../src/jobstore.ts";
+import { applyTimeoutPolicy, resolveTimeoutPolicy, timeoutGuideline } from "../src/timeout.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -178,6 +179,27 @@ console.log("\n12. powershell grace is longer than bash's");
 	check("powershell grace is 10 s", DEFAULT_POWERSHELL_GRACE_MS === 10_000, String(DEFAULT_POWERSHELL_GRACE_MS));
 	// The data behind the split: powershell's median is 2.0 s, so a 5 s grace would job 31.8% of calls.
 	check("powershell grace exceeds its documented median (2.0 s)", DEFAULT_POWERSHELL_GRACE_MS > 2_000);
+}
+
+console.log("\n13. timeout policy absorbed from shell-default-timeout");
+{
+	// The behaviour must match the extension this replaces, or removing it is a regression.
+	const p = resolveTimeoutPolicy({ shellDefaultTimeout: 1800 });
+	check("settings.shellDefaultTimeout is used", p.defaultSeconds === 1800, JSON.stringify(p));
+	check("no cap unless configured", p.maxSeconds === 0, JSON.stringify(p));
+	check("an omitted timeout gets the default", applyTimeoutPolicy(undefined, p) === 1800);
+	check("timeout 0 gets the default", applyTimeoutPolicy(0, p) === 1800);
+	check("an explicit shorter timeout is preserved", applyTimeoutPolicy(60, p) === 60);
+	check("without a cap a long timeout is honoured", applyTimeoutPolicy(99_999, p) === 99_999);
+
+	const capped = resolveTimeoutPolicy({ shellDefaultTimeout: 1800, shellMaxTimeout: 3600 });
+	check("a configured cap is applied", applyTimeoutPolicy(99_999, capped) === 3600, JSON.stringify(capped));
+	check(
+		"a cap below the default is raised to it",
+		resolveTimeoutPolicy({ shellDefaultTimeout: 600, shellMaxTimeout: 10 }).maxSeconds === 600,
+	);
+	check("fallback is 120 s when nothing is set", resolveTimeoutPolicy({}).defaultSeconds === 120);
+	check("the guideline names the default", /default 1800 seconds/.test(timeoutGuideline(p)), timeoutGuideline(p));
 }
 
 rmSync(root, { recursive: true, force: true });

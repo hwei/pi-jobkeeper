@@ -23,6 +23,12 @@ import {
 	shellReadablePath,
 } from "./operations.ts";
 import { detectPureWait, pureWaitRefusal } from "./waitguard.ts";
+import {
+	applyTimeoutPolicy,
+	policyIsConfigured,
+	resolveTimeoutPolicy,
+	timeoutGuideline,
+} from "./timeout.ts";
 
 export interface JobkeeperOverrides {
 	/** Grace before a bash command becomes a job. Default 5 s. */
@@ -46,6 +52,16 @@ const isLive = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rp
 export default function jobkeeperExtension(pi: ExtensionAPI, overrides: JobkeeperOverrides = {}) {
 	const graceMs = overrides.graceMs ?? DEFAULT_GRACE_MS;
 	const powershellGraceMs = overrides.powershellGraceMs ?? DEFAULT_POWERSHELL_GRACE_MS;
+	/** Read once at load; `getSettings()` is best effort and the values do not change mid-session. */
+	const settingsSnapshot = (): Record<string, unknown> => {
+		try {
+			return pi.getSettings() as Record<string, unknown>;
+		} catch {
+			return {};
+		}
+	};
+	const timeoutPolicy = resolveTimeoutPolicy(settingsSnapshot());
+	let timeoutGuidelineShown = false;
 	let store: JobStore | undefined;
 	let sessionId = "session";
 	let ctxRef: ExtensionContext | undefined;
@@ -96,6 +112,19 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		);
 	};
 
+	/**
+	 * Enforce the default and cap on every shell call, in **every** mode.
+	 *
+	 * This is registered outside the live-mode branch on purpose. In `pi -p` jobkeeper installs no
+	 * tools at all (no delivery channel), so without this a hung command there would have no timeout
+	 * whatsoever — a regression against the extension this replaces, which ran everywhere.
+	 */
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+		const input = event.input as { timeout?: unknown };
+		input.timeout = applyTimeoutPolicy(input.timeout, timeoutPolicy);
+	});
+
 	pi.on("session_start", async (event, ctx) => {
 		ctxRef = ctx;
 		shutDown = false;
@@ -104,7 +133,8 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		// that could never report: an absent override needs no refusal, and it cannot trap a job in
 		// a process that is about to exit.
 		if (!isLive(ctx)) {
-			log("jobkeeper idle: print/json mode has no delivery channel");
+			log("jobkeeper idle in print/json mode: timeout guard only, no job tools");
+			tellModelAboutTimeouts();
 			return;
 		}
 
@@ -113,7 +143,23 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		registerBash(s);
 		registerPowerShell(s);
 		registerJobsTool(s);
+		tellModelAboutTimeouts();
 	});
+
+	/** Tell the model the default exists, so it knows to opt into a longer one when it needs to. */
+	function tellModelAboutTimeouts(): void {
+		// Registered once at load, not per session: a listener added inside `session_start` would be
+		// added again on every reload and push duplicate guidelines into the prompt.
+		if (timeoutGuidelineShown) return;
+		timeoutGuidelineShown = true;
+		if (!policyIsConfigured(settingsSnapshot())) return;
+		const guideline = timeoutGuideline(timeoutPolicy);
+		pi.on("before_agent_start", (event) => {
+			const guidelines = event.systemPromptOptions.promptGuidelines;
+			if (Array.isArray(guidelines) && !guidelines.some((g) => g.startsWith("Shell tools (bash, powershell) apply a timeout")))
+				guidelines.push(guideline);
+		});
+	}
 
 	/**
 	 * Install the `bash` override.
