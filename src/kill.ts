@@ -106,14 +106,19 @@ function posixGroupKill(pid: number, signal: NodeJS.Signals): string {
  * one pid dies.
  */
 async function taskkill(pid: number): Promise<string> {
+	// `taskkill` writes in the console's OEM code page, which is GBK on a zh-CN Windows. Decoding it
+	// as utf8 produced mojibake in the text shown to the model (`�ɹ�: ����ֹ PID ...`), so the output
+	// is captured as bytes and only its *shape* is used. A localised success message is not worth
+	// carrying into the transcript.
 	const result = spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], {
-		encoding: "utf8",
+		// `buffer` keeps it bytes so no decoder can mangle it; we only read the exit status.
+		encoding: "buffer",
 		timeout: 10_000,
 		windowsHide: true,
 	});
 	if (result.error) return `taskkill could not run: ${result.error.message}`;
-	const out = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim().replace(/\s+/g, " ");
-	// "not found" means it already exited, which is the outcome we wanted.
-	if (/not found|не найдено|找不到/i.test(out)) return `pid ${pid} was already gone`;
-	return `taskkill exit ${result.status ?? "?"}${out ? `: ${out}` : ""}`;
+	if (result.status === 0) return `taskkill stopped the tree under pid ${pid}`;
+	// A non-zero exit usually means the pid was already gone. Say that without quoting the
+	// localised text, which would be mojibake on any non-English Windows.
+	return `taskkill exited ${result.status ?? "?"} for pid ${pid} (it may already have been gone)`;
 }

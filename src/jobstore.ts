@@ -43,6 +43,8 @@ export interface JobRecord {
 	delivered: boolean;
 	/** Set when the tool's `timeout` expired rather than the command finishing. */
 	timedOut?: boolean;
+	/** A kill is in flight; the child's own exit handler must not report it as a natural exit. */
+	killing?: boolean;
 	/** Line count, for the pointer text. */
 	lines: number;
 }
@@ -142,6 +144,9 @@ export class JobStore {
 		input.child.stderr?.on("data", capture);
 
 		input.child.once("close", (code, signal) => {
+			// A kill in progress owns the outcome: this callback would otherwise report "exited 1"
+			// for a job that was just stopped on purpose.
+			if (record.killing) return;
 			const exitCode = code ?? (signal ? 128 : 1);
 			this.finish(id, "exited", exitCode);
 		});
@@ -237,6 +242,11 @@ export class JobStore {
 		if (!record) return { verdict: "unconfirmed", detail: `no job ${id}` };
 		if (record.state !== "running") return { verdict: "confirmed", detail: `${id} already ${record.state}` };
 		if (!child) return { verdict: "unconfirmed", detail: `no handle for ${id}` };
+
+		// `killTree` waits out a grace period. During it the child's own `close` handler fires and
+		// would record "exited 1" — a lie, because this job is being killed on purpose. `killing`
+		// makes that handler stand down so the outcome below is the one reported.
+		record.killing = true;
 		const outcome = await killTree(child, "SIGTERM");
 		record.killVerdict = outcome.verdict;
 		this.finish(id, reason, null);

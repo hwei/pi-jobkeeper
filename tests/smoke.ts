@@ -217,6 +217,11 @@ console.log("\n5. jobs inspection");
 			const outcome = await store.kill(live.id);
 			check("jobs kill reports a verdict", ["confirmed", "unconfirmed", "unverified"].includes(outcome.verdict), outcome.detail);
 			check("a killed job is no longer running", store.running().length === 0);
+			// `killTree` waits out a grace period, during which the child's own `close` handler fires.
+			// Before `killing` existed it won that race and reported "exited 1" for a job that was
+			// killed on purpose.
+			const after = store.get(live.id);
+			check("a killed job reports 'killed', not 'exited'", after?.state === "killed", `state=${after?.state} exit=${after?.exitCode}`);
 		}
 	}
 	rmSync(root, { recursive: true, force: true });
