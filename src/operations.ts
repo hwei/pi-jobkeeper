@@ -1,0 +1,234 @@
+/**
+ * The exec layer: pi's own bash tool, with one change — a command that is still running after the
+ * grace period hands back a job pointer instead of holding the turn open.
+ *
+ * This replaces `BashOperations.exec` rather than rewriting commands shell-side. That matters:
+ *
+ *   - We own the ChildProcess handle, so the exit code is real and the process tree is killable.
+ *   - pi's truncation, `full_output_path`, rendering and error handling stay exactly as they were.
+ *   - The shell comes from `getShellConfig()`, so a user-set `shellPath` (Git Bash, niubash, …) is
+ *     honoured without this extension knowing what a shell is.
+ *
+ * The alternative — a `tool_call` hook that rewrites the command into a polling script — cannot do
+ * any of that. It has no pid, it fakes the exit code, and it needs a status file as IPC.
+ *
+ * Contract note: `BashOperations.exec` returns only `{ exitCode }`. Everything the model sees must
+ * reach it through `onData`, which is why the handoff pointer is written there before returning.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { getShellConfig } from "@earendil-works/pi-coding-agent";
+import type { JobStore } from "./jobstore.ts";
+import { killTree } from "./kill.ts";
+
+/** How long a command may hold the turn before it becomes a job. */
+export const DEFAULT_GRACE_MS = 5_000;
+
+export interface ExecOptions {
+	/** Receives stdout and stderr chunks, already merged, exactly as pi's bash tool expects. */
+	onData: (data: Buffer) => void;
+	signal?: AbortSignal;
+	/** Seconds, from the tool's `timeout` parameter. */
+	timeout?: number;
+	env?: NodeJS.ProcessEnv;
+}
+
+export interface ExecResult {
+	exitCode: number | null;
+}
+
+export interface OperationsDeps {
+	store: JobStore;
+	/** pi's `shellPath` setting, if the user set one. Passed straight to `getShellConfig`. */
+	shellPath?: string;
+	/** Grace before the turn is released. Test seam. */
+	graceMs?: number;
+	now?: () => number;
+}
+
+/** True when this exec handed the command to the job store instead of waiting for it. */
+export interface HandoffMark {
+	jobId: string;
+}
+
+/**
+ * Build the `operations` object pi's bash tool accepts.
+ *
+ * `exec` resolves as soon as either the command exits or the grace period elapses. In the second
+ * case the child is re-homed into the job store and a pointer is written as the tool output; the
+ * job's completion later arrives as a wake, not as this tool result.
+ */
+export function createJobkeeperOperations(deps: OperationsDeps) {
+	const graceMs = deps.graceMs ?? DEFAULT_GRACE_MS;
+	const now = deps.now ?? Date.now;
+	return {
+		async exec(command: string, cwd: string, options: ExecOptions): Promise<ExecResult> {
+			const shell = getShellConfig(deps.shellPath);
+			const fromStdin = shell.commandTransport === "stdin";
+			const args = fromStdin ? [...shell.args] : [...shell.args, command];
+
+			const child = spawn(shell.shell, args, {
+				cwd,
+				// POSIX needs its own process group so the tree can be signalled as a group. On
+				// Windows `taskkill /T` walks recorded parent pids instead, and `detached: true`
+				// there is what makes a child outlive a shell that exits.
+				detached: process.platform !== "win32",
+				env: options.env ?? process.env,
+				stdio: [fromStdin ? "pipe" : "ignore", "pipe", "pipe"],
+				windowsHide: true,
+			});
+
+			if (fromStdin) {
+				child.stdin?.on("error", () => {});
+				child.stdin?.end(command);
+			}
+
+			// Output is streamed straight through while we are still in the grace window, so a
+			// command that finishes quickly behaves exactly like pi's own bash tool.
+			child.stdout?.on("data", options.onData);
+			child.stderr?.on("data", options.onData);
+
+			const outcome = await Promise.race<Outcome>([
+				exitOf(child),
+				abortOf(options.signal),
+				timeoutOf(options.timeout),
+				graceOf(graceMs),
+			]);
+
+			if (outcome.kind === "exited") return { exitCode: outcome.exitCode };
+
+			if (outcome.kind === "aborted") {
+				// Esc or a cancelled run: kill the tree and report it the way pi's bash tool does,
+				// so callers see a cancelled command rather than a success.
+				await killTree(child, "SIGTERM");
+				throw new Error("aborted");
+			}
+
+			if (outcome.kind === "timeout") {
+				await killTree(child, "SIGKILL");
+				throw new Error(`timeout:${options.timeout}`);
+			}
+
+			// Grace elapsed with the command still running: it becomes a job.
+			//
+			// The tool's `timeout` must survive the handoff. It is the model's own statement that the
+			// command should not run forever, and `shell-default-timeout.ts` injects one into every call;
+			// dropping it here would silently turn "this may run for 2 s" into "this may run forever".
+			// Measured before this was wired: `timeout: 2` with a 10 s sleep was still running at 4.2 s.
+			const job = deps.store.adopt({
+				command,
+				cwd,
+				child,
+				startedAt: now() - graceMs,
+				onData: options.onData,
+				...(options.timeout && options.timeout > 0 ? { timeoutMs: options.timeout * 1000 } : {}),
+			});
+			// The pointer reaches the model as this tool call's output.
+			options.onData(Buffer.from(handoffText(job.id, command, deps.store.logPath(job.id))));
+			// Exit 0 on purpose: the tool call succeeded, it just did not finish the work. A non-zero
+			// code would make the model treat a healthy handoff as a failure and retry the command.
+			return { exitCode: 0 };
+		},
+	};
+}
+
+type Outcome =
+	| { kind: "exited"; exitCode: number | null }
+	| { kind: "aborted" }
+	| { kind: "timeout" }
+	| { kind: "grace" };
+
+/** Resolve when the child exits. Never rejects. */
+function exitOf(child: ChildProcess): Promise<Outcome> {
+	return new Promise((resolve) => {
+		let settled = false;
+		const done = (exitCode: number | null) => {
+			if (settled) return;
+			settled = true;
+			resolve({ kind: "exited", exitCode });
+		};
+		child.once("error", () => done(1));
+		// `close` rather than `exit`: `exit` fires while output may still be buffered in the pipes,
+		// and resolving then would truncate a command's last lines (earendil-works/pi#5303).
+		child.once("close", (code, signal) => done(code ?? (signal ? 128 + signalNumber(signal) : 1)));
+	});
+}
+
+function abortOf(signal: AbortSignal | undefined): Promise<Outcome> {
+	if (!signal) return never();
+	if (signal.aborted) return Promise.resolve({ kind: "aborted" });
+	return new Promise((resolve) => {
+		signal.addEventListener("abort", () => resolve({ kind: "aborted" }), { once: true });
+	});
+}
+
+function timeoutOf(seconds: number | undefined): Promise<Outcome> {
+	if (!seconds || seconds <= 0) return never();
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve({ kind: "timeout" }), seconds * 1000);
+		// Unref'd: a pending timeout must not be the reason the event loop stays alive.
+		timer.unref?.();
+	});
+}
+
+function graceOf(ms: number): Promise<Outcome> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve({ kind: "grace" }), ms);
+		timer.unref?.();
+	});
+}
+
+function never<T>(): Promise<T> {
+	return new Promise<T>(() => {});
+}
+
+const SIGNALS: Record<string, number> = {
+	SIGHUP: 1,
+	SIGINT: 2,
+	SIGQUIT: 3,
+	SIGKILL: 9,
+	SIGTERM: 15,
+	SIGBREAK: 21,
+};
+
+function signalNumber(signal: string): number {
+	return SIGNALS[signal] ?? 1;
+}
+
+/**
+ * The pointer the model gets instead of a held turn.
+ *
+ * Deliberately short — one line of state, the command, the log path — and deliberately ends by
+ * naming the delivery. A model that is unsure whether it will be told will poll; a model that knows
+ * where the message lands ends its turn instead.
+ *
+ * The path is given in the form the shell can use. A Windows path handed to Git Bash loses its
+ * backslashes (`C:\Users\...` becomes `C:Users...`), which is a trap this repo's AGENTS.md already
+ * documents; measured here, the model pasted the path straight into `cat` and got ENOENT. Quoting
+ * and forward slashes make the exact string in the pointer runnable in the same shell that produced
+ * the job.
+ */
+export function handoffText(id: string, command: string, logPath: string): string {
+	const oneLine = command.replace(/\s+/g, " ").trim();
+	const shown = oneLine.length > 88 ? `${oneLine.slice(0, 87)}…` : oneLine;
+	return [
+		``,
+		`Running in background as ${id} (${shown}).`,
+		`It reaches you when it ends: a steer at your next tool step, or a new turn once you have ended yours.`,
+		`Full output: ${shellReadablePath(logPath)}`,
+		`Do not poll it with tail, grep or sleep, and do not re-run it. If nothing else needs doing, end your turn.`,
+	].join("\n");
+}
+
+/**
+ * A path the harness's shell can read literally.
+ *
+ * Git Bash translates POSIX paths to Windows ones itself, so `/c/Users/x` is both valid and immune
+ * to the backslash-eating that mangles `C:\Users\x`. Left alone on POSIX, where it already is one.
+ */
+export function shellReadablePath(path: string): string {
+	if (process.platform !== "win32") return path;
+	const drive = /^([A-Za-z]):[\\/](.*)$/.exec(path);
+	if (!drive) return path;
+	return `/${drive[1]!.toLowerCase()}/${drive[2]!.replace(/\\/g, "/")}`;
+}

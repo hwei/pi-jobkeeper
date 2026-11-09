@@ -1,0 +1,238 @@
+/**
+ * pi-jobkeeper — keep the turn moving.
+ *
+ * One idea: a shell command must never hold the turn open for longer than a few seconds. If it is
+ * still running after the grace period it becomes a job with a pointer, and its completion reaches
+ * the model as a steer at the next tool step.
+ *
+ * This replaces pi's `bash` tool definition but reuses pi's implementation, only swapping
+ * `operations.exec`. Truncation, `full_output_path`, rendering, `shellPath` and
+ * `shellCommandPrefix` all keep behaving exactly as pi documents them.
+ */
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { JobStore, type JobRecord } from "./jobstore.ts";
+import { createJobkeeperOperations, DEFAULT_GRACE_MS, shellReadablePath } from "./operations.ts";
+import { detectPureWait, pureWaitRefusal } from "./waitguard.ts";
+
+export interface JobkeeperOverrides {
+	/** Grace before a command becomes a job. Default 5 s. */
+	graceMs?: number;
+	/** Where job state lives. Default `~/.pi/agent/jobkeeper`. */
+	root?: string;
+}
+
+/** One result shape for the `jobs` tool, so both branches typecheck as one type. */
+interface JobsResult {
+	content: { type: "text"; text: string }[];
+	details: { action: "list" | "log"; id: string };
+}
+
+/** Modes that stay alive after a run. Print and JSON do not: the process ends with the prompt, so
+ * a job could never report back and a wake could never be delivered. */
+const isLive = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
+
+export default function jobkeeperExtension(pi: ExtensionAPI, overrides: JobkeeperOverrides = {}) {
+	const graceMs = overrides.graceMs ?? DEFAULT_GRACE_MS;
+	let store: JobStore | undefined;
+	let sessionId = "session";
+	let ctxRef: ExtensionContext | undefined;
+	let shutDown = false;
+
+	const log = (message: string) => {
+		if (shutDown) return;
+		try {
+			pi.appendEntry("jobkeeper-log", { message, at: Date.now() });
+		} catch {
+			// Logging must never break a session.
+		}
+	};
+
+	/** Build the store for the current session, once. */
+	const ensureStore = (ctx: ExtensionContext): JobStore => {
+		ctxRef = ctx;
+		sessionId = ctx.sessionManager.getSessionId() || "session";
+		store ??= new JobStore(
+			{
+				sessionId: () => sessionId,
+				wake: (record, text) => deliver(record, text),
+				log,
+			},
+			overrides.root,
+		);
+		return store;
+	};
+
+	/**
+	 * Hand a finished job to the model.
+	 *
+	 * `steer` is the whole point: a `followUp` is drained only after the agent loop ends, so a job
+	 * that finished mid-run was announced 148 s late and started an extra run afterwards (measured,
+	 * session 01a1aecd). A steer is drained at the next tool step of the same run, and when the
+	 * model has settled it starts a turn on its own.
+	 */
+	const deliver = (record: JobRecord, text: string) => {
+		if (shutDown || !ctxRef) return;
+		pi.sendMessage(
+			{
+				customType: "jobkeeper",
+				content: text,
+				display: true,
+				details: { id: record.id, state: record.state, exitCode: record.exitCode },
+			},
+			{ triggerTurn: true, deliverAs: "steer" },
+		);
+	};
+
+	pi.on("session_start", async (event, ctx) => {
+		ctxRef = ctx;
+		shutDown = false;
+
+		// Print and JSON mode end with the run. Withhold the bash override instead of installing one
+		// that could never report: an absent override needs no refusal, and it cannot trap a job in
+		// a process that is about to exit.
+		if (!isLive(ctx)) {
+			log("jobkeeper idle: print/json mode has no delivery channel");
+			return;
+		}
+
+		const s = ensureStore(ctx);
+		s.reconcile();
+		registerBash(s);
+		registerJobsTool(s);
+	});
+
+	/**
+	 * `jobs` — read-only state for a job the model already has a pointer to.
+	 *
+	 * This exists for the moment the pointer is not enough: `list` after a reload, `log` when the
+	 * wake's last few lines are not the part that matters. It deliberately cannot start anything, so
+	 * it never becomes an alternative way to run a command and never competes with `bash`.
+	 */
+	function registerJobsTool(s: JobStore): void {
+		pi.registerTool({
+			name: "jobs",
+			label: "Jobs",
+			description:
+				"Inspect background jobs started by bash in this session. Read-only: it cannot start, stop or wait for anything. " +
+				"Use `list` when you lost track, `log` when you need output the wake did not include.",
+			promptSnippet: "Inspect background jobs from bash (read-only)",
+			promptGuidelines: [
+				"A job's completion reaches you by itself; call `jobs` only when you genuinely need more than the pointer gave you.",
+				"`jobs list` twice in a row returns the same thing. Nothing new to learn: end your turn instead.",
+			],
+			parameters: Type.Object({
+				action: Type.Union([Type.Literal("list"), Type.Literal("log")], {
+					description: '"list" every job in this session, or "log" the tail of one job.',
+				}),
+				id: Type.Optional(Type.String({ description: 'Job id for action "log", e.g. "job-1".' })),
+				lines: Type.Optional(Type.Number({ description: 'For action "log": how many trailing lines. Default 40.' })),
+			}),
+			async execute(_toolCallId, params) {
+				// Both branches return the same `details` shape; a tool's result type must be one type.
+				if (params.action === "list") {
+					const result: JobsResult = {
+						content: [{ type: "text", text: s.listText() }],
+						details: { action: "list", id: "" },
+					};
+					return result;
+				}
+
+				const id = params.id?.trim();
+				if (!id) throw new Error('action "log" needs an `id`, e.g. "job-1".');
+				const record = s.get(id);
+				if (!record) {
+					const known = s.all().map((job) => job.id);
+					throw new Error(`No job ${id}. Known: ${known.length ? known.join(", ") : "none"}.`);
+				}
+				const lines = s.tail(id, Math.min(params.lines ?? 40, 200));
+				const seconds = Math.round((Date.now() - record.startedAt) / 1000);
+				const head =
+					record.state === "running"
+						? `${record.id} still running ${seconds}s: ${lines.length} line(s) so far`
+						: `${record.id} ${record.state}${record.exitCode === null ? "" : ` (${record.exitCode})`}`;
+				// "(no output)" for a running job reads as "this command produced nothing". Say which
+				// of the two it is: nothing yet, or nothing at all.
+				const body =
+					lines.length > 0
+						? lines.join("\n")
+						: record.state === "running"
+							? "(no output yet — the job is still running)"
+							: "(no output)";
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: [head, `log: ${shellReadablePath(s.logPath(id))}`, lines.length ? lines.join("\n") : "(no output)"].join("\n"),
+						},
+					],
+					details: { action: "log" as const, id },
+				};
+			},
+		});
+	}
+
+	/** Install the bash override. Called only in a live session. */
+	function registerBash(s: JobStore): void {
+		const settings = pi.getSettings() as { shellPath?: string };
+		const operations = createJobkeeperOperations({
+			store: s,
+			graceMs,
+			...(settings.shellPath ? { shellPath: settings.shellPath } : {}),
+		});
+		// Reuse pi's own definition so every documented behaviour is preserved, then swap the
+		// executor underneath it.
+		const base = createBashToolDefinition(ctxRef?.cwd ?? process.cwd(), {
+			operations,
+			...(settings.shellPath ? { shellPath: settings.shellPath } : {}),
+		});
+
+		pi.registerTool({
+			...base,
+			name: "bash",
+			label: "bash (jobkeeper)",
+			description:
+				base.description +
+				` A command still running after ${Math.round(graceMs / 1000)} s returns a job id instead of blocking; ` +
+				"you are told when it ends.",
+			promptGuidelines: [
+				...(base.promptGuidelines ?? []),
+				`A command still running after ${Math.round(graceMs / 1000)} s returns a job id and keeps running. Its completion reaches you as a steer at your next tool step, or a new turn once you have ended yours.`,
+				"Do not poll a job with tail, grep or sleep, and do not re-run it. If nothing else needs doing, end your turn.",
+				"Never use `sleep` to wait for something. Start the work and let the wake come to you.",
+			],
+			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				ctxRef = ctx;
+				// A wait for a job that is already running is refused rather than run: it would hold
+				// every completion, the next step and user input behind it, and end nothing.
+				const wait = detectPureWait(String(params.command ?? ""));
+				if (wait) {
+					const running = s.running();
+					if (running.length > 0) {
+						// `details` must stay `BashToolDetails`-shaped: pi renders a bash result through
+						// the same component whatever the outcome, and an unrelated shape breaks it.
+						return {
+							content: [{ type: "text" as const, text: pureWaitRefusal(wait, running) }],
+							details: undefined,
+							isError: true,
+						};
+					}
+				}
+				return base.execute(toolCallId, params, signal, onUpdate, ctx);
+			},
+		});
+	}
+
+	pi.on("session_shutdown", async () => {
+		// A session shutdown must not leave a job writing to the repo. This is the one place where
+		// killing is right: the process is going away, so nothing could ever report the outcome.
+		const s = store;
+		if (s) {
+			await s.shutdown();
+			s.clearFiles();
+		}
+		shutDown = true;
+	});
+}

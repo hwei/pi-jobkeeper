@@ -1,0 +1,16 @@
+{
+  "name": "pi-jobkeeper",
+  "version": "0.1.0",
+  "description": "Keep the turn moving: a bash command that outlives a short grace period becomes a job with a pointer, and its completion wakes the agent. Windows process-tree aware.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "keywords": ["pi-package", "pi-extension", "bash", "background", "jobs", "windows"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}
