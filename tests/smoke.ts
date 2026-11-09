@@ -212,7 +212,12 @@ console.log("\n5. jobs inspection");
 	check("a slow job is still tracked as running", Boolean(live), store.listText());
 	if (live) {
 		check("a running job has no tail yet", store.tail(live.id).length === 0);
-		await store.kill(live.id);
+		if (live) {
+			// `jobs kill` uses the same path the tool does.
+			const outcome = await store.kill(live.id);
+			check("jobs kill reports a verdict", ["confirmed", "unconfirmed", "unverified"].includes(outcome.verdict), outcome.detail);
+			check("a killed job is no longer running", store.running().length === 0);
+		}
 	}
 	rmSync(root, { recursive: true, force: true });
 }

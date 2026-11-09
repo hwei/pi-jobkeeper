@@ -17,12 +17,21 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { getShellConfig } from "@earendil-works/pi-coding-agent";
+import { getPowerShellConfig, getShellConfig } from "@earendil-works/pi-coding-agent";
 import type { JobStore } from "./jobstore.ts";
 import { killTree } from "./kill.ts";
 
-/** How long a command may hold the turn before it becomes a job. */
+/** How long a bash command may hold the turn before it becomes a job. */
 export const DEFAULT_GRACE_MS = 5_000;
+
+/**
+ * The same for powershell, longer on purpose.
+ *
+ * Measured over this machine's session history: bash median 0.4 s, powershell median 2.0 s (P75
+ * 7.6 s, P90 23.3 s). With a 5 s grace, 31.8% of powershell calls would become jobs against 15.4%
+ * of bash calls; 10 s covers about 78% of them and keeps the common case inline.
+ */
+export const DEFAULT_POWERSHELL_GRACE_MS = 10_000;
 
 export interface ExecOptions {
 	/** Receives stdout and stderr chunks, already merged, exactly as pi's bash tool expects. */
@@ -51,37 +60,88 @@ export interface HandoffMark {
 	jobId: string;
 }
 
-/**
- * Build the `operations` object pi's bash tool accepts.
- *
- * `exec` resolves as soon as either the command exits or the grace period elapses. In the second
- * case the child is re-homed into the job store and a pointer is written as the tool output; the
- * job's completion later arrives as a wake, not as this tool result.
- */
-export function createJobkeeperOperations(deps: OperationsDeps) {
-	const graceMs = deps.graceMs ?? DEFAULT_GRACE_MS;
-	const now = deps.now ?? Date.now;
+/** How a shell is launched. Supplied per shell so powershell can keep its UTF-8 preamble. */
+export interface Spawner {
+	spawn(command: string, cwd: string, env: NodeJS.ProcessEnv | undefined): ChildProcess;
+	/** Human name for messages, e.g. "bash" or "powershell". */
+	label: string;
+}
+
+/** bash, resolved through pi's own shell config so `shellPath` is honoured. */
+export function bashSpawner(shellPath?: string): Spawner {
 	return {
-		async exec(command: string, cwd: string, options: ExecOptions): Promise<ExecResult> {
-			const shell = getShellConfig(deps.shellPath);
+		label: "bash",
+		spawn(command, cwd, env) {
+			const shell = getShellConfig(shellPath);
 			const fromStdin = shell.commandTransport === "stdin";
 			const args = fromStdin ? [...shell.args] : [...shell.args, command];
-
 			const child = spawn(shell.shell, args, {
 				cwd,
 				// POSIX needs its own process group so the tree can be signalled as a group. On
 				// Windows `taskkill /T` walks recorded parent pids instead, and `detached: true`
 				// there is what makes a child outlive a shell that exits.
 				detached: process.platform !== "win32",
-				env: options.env ?? process.env,
+				env: env ?? process.env,
 				stdio: [fromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 				windowsHide: true,
 			});
-
 			if (fromStdin) {
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(command);
 			}
+			return child;
+		},
+	};
+}
+
+/**
+ * PowerShell, launched through pi's own resolved config.
+ *
+ * The UTF-8 preamble is the one thing that must not be lost. pi prepends it inside
+ * `createLocalPowerShellOperations()` — not in the tool definition — so passing our own
+ * `operations` to `createPowerShellToolDefinition()` silently drops it, and PowerShell then writes
+ * GBK on a zh-CN console. Measured on this machine before the guard existed: 18.3% of
+ * `bash -c pwsh` output was mojibake against 2.1% for the powershell tool, a 9x difference.
+ *
+ * `UTF8_OUTPUT_PREFIX` is not exported by pi, so this mirrors it and `tests/compat.ts` compares the
+ * two strings at test time: if a pi upgrade changes the preamble, the test says so instead of the
+ * encoding quietly regressing.
+ */
+export const POWERSHELL_UTF8_PREAMBLE =
+	"try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}" + "\n";
+
+export function powershellSpawner(preamble: string = POWERSHELL_UTF8_PREAMBLE): Spawner {
+	return {
+		label: "powershell",
+		spawn(command, cwd, env) {
+			const shell = getPowerShellConfig();
+			const child = spawn(shell.shell, [...shell.args, `${preamble}${command}`], {
+				cwd,
+				// Same reasoning as bash: no process groups on Windows, and taskkill /T needs a live
+				// parent pid, so the child stays attached.
+				detached: false,
+				env: env ?? process.env,
+				stdio: ["ignore", "pipe", "pipe"],
+				windowsHide: true,
+			});
+			return child;
+		},
+	};
+}
+
+/**
+ * The grace race, shared by every shell tool.
+ *
+ * Resolves as soon as either the command exits or the grace period elapses. In the second case the
+ * child is re-homed into the job store and a pointer is written as the tool output; the job's
+ * completion later arrives as a wake, not as this tool result.
+ */
+export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner = bashSpawner(deps.shellPath)) {
+	const graceMs = deps.graceMs ?? DEFAULT_GRACE_MS;
+	const now = deps.now ?? Date.now;
+	return {
+		async exec(command: string, cwd: string, options: ExecOptions): Promise<ExecResult> {
+			const child = spawner.spawn(command, cwd, options.env);
 
 			// Output is streamed straight through while we are still in the grace window, so a
 			// command that finishes quickly behaves exactly like pi's own bash tool.

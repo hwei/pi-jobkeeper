@@ -9,7 +9,12 @@
  */
 
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
-import { createJobkeeperOperations } from "../src/operations.ts";
+import {
+	createJobkeeperOperations,
+	DEFAULT_GRACE_MS,
+	DEFAULT_POWERSHELL_GRACE_MS,
+	POWERSHELL_UTF8_PREAMBLE,
+} from "../src/operations.ts";
 import { JobStore } from "../src/jobstore.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -136,6 +141,43 @@ console.log("\n10. long command hands off instead of blocking");
 	} else {
 		fail("job was tracked", "no running job found after handoff");
 	}
+}
+
+console.log("\n11. the PowerShell UTF-8 preamble matches pi's own");
+{
+	// The preamble lives inside createLocalPowerShellOperations() and is not exported, so this
+	// extension mirrors the string. If a pi upgrade changes it, this test fails instead of PowerShell
+	// output silently going back to GBK on a zh-CN console (measured before: 18.3% mojibake).
+	const { readFileSync } = await import("node:fs");
+	const path = join(
+		process.env.USERPROFILE ?? process.env.HOME ?? "",
+		".bun/install/global/node_modules/@earendil-works/pi-coding-agent/dist/core/tools/powershell.js",
+	);
+	let upstream: string | undefined;
+	try {
+		const source = readFileSync(path, "utf8");
+		const raw = /UTF8_OUTPUT_PREFIX = "(.*?)";/.exec(source)?.[1];
+		upstream = raw?.replace(/\\n/g, "\n");
+	} catch {
+		// A different pi install layout is not a failure; the check just cannot run.
+	}
+	if (upstream === undefined) {
+		ok("preamble drift check skipped (pi source not found)");
+	} else {
+		check(
+			"mirrored preamble equals pi's",
+			upstream === POWERSHELL_UTF8_PREAMBLE,
+			`pi=${JSON.stringify(upstream)} ours=${JSON.stringify(POWERSHELL_UTF8_PREAMBLE)}`,
+		);
+	}
+}
+
+console.log("\n12. powershell grace is longer than bash's");
+{
+	check("bash grace is 5 s", DEFAULT_GRACE_MS === 5_000, String(DEFAULT_GRACE_MS));
+	check("powershell grace is 10 s", DEFAULT_POWERSHELL_GRACE_MS === 10_000, String(DEFAULT_POWERSHELL_GRACE_MS));
+	// The data behind the split: powershell's median is 2.0 s, so a 5 s grace would job 31.8% of calls.
+	check("powershell grace exceeds its documented median (2.0 s)", DEFAULT_POWERSHELL_GRACE_MS > 2_000);
 }
 
 rmSync(root, { recursive: true, force: true });

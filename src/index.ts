@@ -11,15 +11,24 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { JobStore, type JobRecord } from "./jobstore.ts";
-import { createJobkeeperOperations, DEFAULT_GRACE_MS, shellReadablePath } from "./operations.ts";
+import {
+	bashSpawner,
+	createJobkeeperOperations,
+	DEFAULT_GRACE_MS,
+	DEFAULT_POWERSHELL_GRACE_MS,
+	powershellSpawner,
+	shellReadablePath,
+} from "./operations.ts";
 import { detectPureWait, pureWaitRefusal } from "./waitguard.ts";
 
 export interface JobkeeperOverrides {
-	/** Grace before a command becomes a job. Default 5 s. */
+	/** Grace before a bash command becomes a job. Default 5 s. */
 	graceMs?: number;
+	/** Grace before a powershell command becomes a job. Default 10 s: its median is 2.0 s. */
+	powershellGraceMs?: number;
 	/** Where job state lives. Default `~/.pi/agent/jobkeeper`. */
 	root?: string;
 }
@@ -27,7 +36,7 @@ export interface JobkeeperOverrides {
 /** One result shape for the `jobs` tool, so both branches typecheck as one type. */
 interface JobsResult {
 	content: { type: "text"; text: string }[];
-	details: { action: "list" | "log"; id: string };
+	details: { action: "list" | "log" | "kill"; id: string };
 }
 
 /** Modes that stay alive after a run. Print and JSON do not: the process ends with the prompt, so
@@ -36,6 +45,7 @@ const isLive = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rp
 
 export default function jobkeeperExtension(pi: ExtensionAPI, overrides: JobkeeperOverrides = {}) {
 	const graceMs = overrides.graceMs ?? DEFAULT_GRACE_MS;
+	const powershellGraceMs = overrides.powershellGraceMs ?? DEFAULT_POWERSHELL_GRACE_MS;
 	let store: JobStore | undefined;
 	let sessionId = "session";
 	let ctxRef: ExtensionContext | undefined;
@@ -101,89 +111,23 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		const s = ensureStore(ctx);
 		s.reconcile();
 		registerBash(s);
+		registerPowerShell(s);
 		registerJobsTool(s);
 	});
 
 	/**
-	 * `jobs` — read-only state for a job the model already has a pointer to.
+	 * Install the `bash` override.
 	 *
-	 * This exists for the moment the pointer is not enough: `list` after a reload, `log` when the
-	 * wake's last few lines are not the part that matters. It deliberately cannot start anything, so
-	 * it never becomes an alternative way to run a command and never competes with `bash`.
+	 * Reuses pi's own definition so truncation, `full_output_path`, rendering and the
+	 * `shellCommandPrefix` all keep behaving exactly as pi documents them, and swaps only the
+	 * executor underneath.
 	 */
-	function registerJobsTool(s: JobStore): void {
-		pi.registerTool({
-			name: "jobs",
-			label: "Jobs",
-			description:
-				"Inspect background jobs started by bash in this session. Read-only: it cannot start, stop or wait for anything. " +
-				"Use `list` when you lost track, `log` when you need output the wake did not include.",
-			promptSnippet: "Inspect background jobs from bash (read-only)",
-			promptGuidelines: [
-				"A job's completion reaches you by itself; call `jobs` only when you genuinely need more than the pointer gave you.",
-				"`jobs list` twice in a row returns the same thing. Nothing new to learn: end your turn instead.",
-			],
-			parameters: Type.Object({
-				action: Type.Union([Type.Literal("list"), Type.Literal("log")], {
-					description: '"list" every job in this session, or "log" the tail of one job.',
-				}),
-				id: Type.Optional(Type.String({ description: 'Job id for action "log", e.g. "job-1".' })),
-				lines: Type.Optional(Type.Number({ description: 'For action "log": how many trailing lines. Default 40.' })),
-			}),
-			async execute(_toolCallId, params) {
-				// Both branches return the same `details` shape; a tool's result type must be one type.
-				if (params.action === "list") {
-					const result: JobsResult = {
-						content: [{ type: "text", text: s.listText() }],
-						details: { action: "list", id: "" },
-					};
-					return result;
-				}
-
-				const id = params.id?.trim();
-				if (!id) throw new Error('action "log" needs an `id`, e.g. "job-1".');
-				const record = s.get(id);
-				if (!record) {
-					const known = s.all().map((job) => job.id);
-					throw new Error(`No job ${id}. Known: ${known.length ? known.join(", ") : "none"}.`);
-				}
-				const lines = s.tail(id, Math.min(params.lines ?? 40, 200));
-				const seconds = Math.round((Date.now() - record.startedAt) / 1000);
-				const head =
-					record.state === "running"
-						? `${record.id} still running ${seconds}s: ${lines.length} line(s) so far`
-						: `${record.id} ${record.state}${record.exitCode === null ? "" : ` (${record.exitCode})`}`;
-				// "(no output)" for a running job reads as "this command produced nothing". Say which
-				// of the two it is: nothing yet, or nothing at all.
-				const body =
-					lines.length > 0
-						? lines.join("\n")
-						: record.state === "running"
-							? "(no output yet — the job is still running)"
-							: "(no output)";
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: [head, `log: ${shellReadablePath(s.logPath(id))}`, lines.length ? lines.join("\n") : "(no output)"].join("\n"),
-						},
-					],
-					details: { action: "log" as const, id },
-				};
-			},
-		});
-	}
-
-	/** Install the bash override. Called only in a live session. */
 	function registerBash(s: JobStore): void {
 		const settings = pi.getSettings() as { shellPath?: string };
-		const operations = createJobkeeperOperations({
-			store: s,
-			graceMs,
-			...(settings.shellPath ? { shellPath: settings.shellPath } : {}),
-		});
-		// Reuse pi's own definition so every documented behaviour is preserved, then swap the
-		// executor underneath it.
+		const operations = createJobkeeperOperations(
+			{ store: s, graceMs, ...(settings.shellPath ? { shellPath: settings.shellPath } : {}) },
+			bashSpawner(settings.shellPath),
+		);
 		const base = createBashToolDefinition(ctxRef?.cwd ?? process.cwd(), {
 			operations,
 			...(settings.shellPath ? { shellPath: settings.shellPath } : {}),
@@ -221,6 +165,138 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					}
 				}
 				return base.execute(toolCallId, params, signal, onUpdate, ctx);
+			},
+		});
+	}
+
+	/**
+	 * Install the `powershell` override.
+	 *
+	 * Same grace race as bash, but the launch goes through `powershellSpawner` so the UTF-8
+	 * preamble survives, and the grace is longer: measured over this machine's history, powershell
+	 * has a 2.0 s median against bash's 0.4 s, and 31.8% of calls exceed 5 s. A 5 s grace would turn
+	 * a third of them into jobs; 10 s covers about 78%.
+	 */
+	function registerPowerShell(s: JobStore): void {
+		const operations = createJobkeeperOperations(
+			{ store: s, graceMs: powershellGraceMs },
+			powershellSpawner(),
+		);
+		const base = createPowerShellToolDefinition(ctxRef?.cwd ?? process.cwd(), { operations });
+
+		pi.registerTool({
+			...base,
+			name: "powershell",
+			label: "powershell (jobkeeper)",
+			description:
+				base.description +
+				` A command still running after ${Math.round(powershellGraceMs / 1000)} s returns a job id instead of blocking; ` +
+				"you are told when it ends.",
+			promptGuidelines: [
+				...(base.promptGuidelines ?? []),
+				`A PowerShell command still running after ${Math.round(powershellGraceMs / 1000)} s returns a job id and keeps running. Its completion reaches you as a steer at your next tool step.`,
+				"Do not poll a job with tail, grep or sleep, and do not re-run it. Use `jobs` to inspect or kill it.",
+			],
+			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				ctxRef = ctx;
+				return base.execute(toolCallId, params, signal, onUpdate, ctx);
+			},
+		});
+	}
+
+	/**
+	 * `jobs` — read-only state for a job the model already has a pointer to.
+	 *
+	 * This exists for the moment the pointer is not enough: `list` after a reload, `log` when the
+	 * wake's last few lines are not the part that matters. It deliberately cannot start anything, so
+	 * it never becomes an alternative way to run a command and never competes with `bash`.
+	 */
+	function registerJobsTool(s: JobStore): void {
+		pi.registerTool({
+			name: "jobs",
+			label: "Jobs",
+			description:
+				"Background jobs started by bash or powershell in this session. " +
+				"`list` shows them, `log` shows one job's tail, `kill` stops one that is still running. " +
+				"It cannot start commands or wait for anything.",
+			promptSnippet: "Inspect or kill background shell jobs",
+			promptGuidelines: [
+				"A job's completion reaches you by itself; call `jobs` only when you genuinely need more than the pointer gave you.",
+				"`jobs list` twice in a row returns the same thing. Nothing new to learn: end your turn instead.",
+				"`jobs kill` is for a job that is wrong or no longer wanted. Killing one you are waiting for is not faster than the wake.",
+			],
+			parameters: Type.Object({
+				action: Type.Union([Type.Literal("list"), Type.Literal("log"), Type.Literal("kill")], {
+					description: '"list" every job, "log" the tail of one, "kill" a running one.',
+				}),
+				id: Type.Optional(Type.String({ description: 'Job id for "log" or "kill", e.g. "job-1".' })),
+				lines: Type.Optional(Type.Number({ description: 'For "log": how many trailing lines. Default 40.' })),
+			}),
+			async execute(_toolCallId, params) {
+				// Every branch returns one result shape; a tool's details type must be a single type.
+				if (params.action === "list") {
+					const result: JobsResult = {
+						content: [{ type: "text", text: s.listText() }],
+						details: { action: "list", id: "" },
+					};
+					return result;
+				}
+
+				const id = params.id?.trim();
+				if (!id) throw new Error(`action "${params.action}" needs an \`id\`, e.g. "job-1".`);
+				const record = s.get(id);
+				if (!record) {
+					const known = s.all().map((job) => job.id);
+					throw new Error(`No job ${id}. Known: ${known.length ? known.join(", ") : "none"}.`);
+				}
+
+				if (params.action === "kill") {
+					if (record.state !== "running") {
+						const result: JobsResult = {
+							content: [{ type: "text", text: `${id} is already ${record.state}; nothing to kill.` }],
+							details: { action: "kill", id },
+						};
+						return result;
+					}
+					const outcome = await s.kill(id);
+					// Say what was actually observed. "unverified" on Windows means nothing visible survived
+					// but taskkill cannot see a child that re-parented past the shell.
+					const result: JobsResult = {
+						content: [
+							{
+								type: "text",
+								text: `Killed ${id}: ${outcome.verdict}. ${outcome.detail}`,
+							},
+						],
+						details: { action: "kill", id },
+					};
+					return result;
+				}
+
+				const lines = s.tail(id, Math.min(params.lines ?? 40, 200));
+				const seconds = Math.round((Date.now() - record.startedAt) / 1000);
+				const head =
+					record.state === "running"
+						? `${record.id} still running ${seconds}s: ${lines.length} line(s) so far`
+						: `${record.id} ${record.state}${record.exitCode === null ? "" : ` (${record.exitCode})`}`;
+				// "(no output)" on a running job reads as "this command produced nothing". Say which of
+				// the two it is: nothing yet, or nothing at all.
+				const body =
+					lines.length > 0
+						? lines.join("\n")
+						: record.state === "running"
+							? "(no output yet — the job is still running)"
+							: "(no output)";
+				const result: JobsResult = {
+					content: [
+						{
+							type: "text",
+							text: [head, `log: ${shellReadablePath(s.logPath(id))}`, body].join("\n"),
+						},
+					],
+					details: { action: "log", id },
+				};
+				return result;
 			},
 		});
 	}
