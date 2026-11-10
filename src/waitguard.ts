@@ -126,17 +126,15 @@ function realWork(rest: string): string[] {
 }
 
 /**
- * What the model gets instead. A refusal has to answer the intent, not just forbid it: the model
- * is trying to wait for something, so it needs to know the message is already on its way.
+ * What the model gets instead. A refusal has to answer the intent, not just forbid it: the model is
+ * trying to wait for something, so the answer is the action that waits.
  */
 export function pureWaitRefusal(wait: PureWait, running: readonly { id: string; command: string }[]): string {
 	const list = running.map((job) => `${job.id} (${job.command.replace(/\s+/g, " ").slice(0, 60)})`).join(", ");
 	const which = running.length === 1 ? "a job is" : "jobs are";
 	return [
-		`Not run: \`sleep ${wait.seconds}\` is only a wait, and ${which} already running.`,
-		`Running: ${list}.`,
-		`Its completion reaches you by itself: a steer at your next tool step, or a new turn once you have ended this one.`,
-		`A blocked tool call cannot make that arrive sooner; it holds that message, your own next step and anything the user types behind it.`,
-		`If nothing else needs doing, end your turn. That is the handoff, and the job wakes you.`,
+		`Not run: \`sleep ${wait.seconds}\` is only a wait, and ${which} already running: ${list}.`,
+		`To wait, call \`jobs\` with \`action: "wait"\`. It returns at once and the job's completion wakes you.`,
+		`A blocked tool call cannot make that arrive sooner; it holds that message and your own next step behind it.`,
 	].join("\n");
 }

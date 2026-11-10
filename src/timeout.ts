@@ -81,6 +81,26 @@ export function applyTimeoutPolicy(current: unknown, policy: TimeoutPolicy): num
 	return given;
 }
 
+/**
+ * Apply the policy to a call that may be explicitly backgrounded.
+ *
+ * A `background: true` call is the model saying "this one is long-lived on purpose" — `vite dev`,
+ * a Jenkins build, a resident server. Injecting the 120 s default there would kill exactly the
+ * process the model asked to keep running, so an explicit `background` gets no default at all.
+ * An explicit `timeout` is still honoured, because then the model did name a limit.
+ *
+ * This is the one hole in "the model cannot opt out of a default": it can, but only by saying so in
+ * a separate field that is visible in the transcript, and only when it also got its own job id back.
+ */
+export function applyTimeoutPolicyToCall(
+	current: unknown,
+	policy: TimeoutPolicy,
+	options: { background?: boolean } = {},
+): number | undefined {
+	if (options.background && firstPositive(current) === undefined) return undefined;
+	return applyTimeoutPolicy(current, policy);
+}
+
 /** The line the model is told, so it knows the default exists and to opt into a longer one. */
 export function timeoutGuideline(policy: TimeoutPolicy): string {
 	const cap = policy.maxSeconds > 0 ? ` Timeouts above ${policy.maxSeconds}s are capped at ${policy.maxSeconds}s.` : "";

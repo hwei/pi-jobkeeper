@@ -1,29 +1,22 @@
 /**
- * Smoke tests for the pieces that do not need a live pi session.
+ * Core jobkeeper behaviour: pure-wait detection, the grace window, exit codes, the wake, reload.
  *
  * Run: bun run tests/smoke.ts
  *
- * These cover the three things that were actually broken in the plugins this replaces:
+ * These are the things that were actually broken in the plugins this replaces:
  *   1. a leading sleep is recognised in every spelling (the `;` form was the incident)
  *   2. a long command becomes a job and the turn is released in ~grace, not at the end
  *   3. the exit code survives, and killing actually kills the tree on Windows
+ *   4. the wake is a pointer, and a reload can still resolve it
  */
 
-import { detectPureWait, pureWaitRefusal, MIN_INTERCEPTED_SLEEP_SECONDS } from "../src/waitguard.ts";
+import { detectPureWait, pureWaitRefusal } from "../src/waitguard.ts";
 import { createJobkeeperOperations, handoffText, shellReadablePath } from "../src/operations.ts";
-import { JobStore, MAX_LOG_BYTES } from "../src/jobstore.ts";
-import { pidAlive } from "../src/kill.ts";
+import { JobStore, MAX_LOG_BYTES, WAKE_COALESCE_MS } from "../src/jobstore.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-
-let failures = 0;
-const ok = (label: string) => console.log(`ok   ${label}`);
-const fail = (label: string, detail?: string) => {
-	failures++;
-	console.log(`FAIL ${label}${detail ? `\n     ${detail}` : ""}`);
-};
-const check = (label: string, condition: boolean, detail?: string) => (condition ? ok(label) : fail(label, detail));
+import { check, done } from "./harness.ts";
 
 // ---------------------------------------------------------------- 1. pure-wait detection
 
@@ -63,7 +56,11 @@ console.log("1. pure-wait detection");
 	const wait = detectPureWait("sleep 100; echo waited")!;
 	const text = pureWaitRefusal(wait, [{ id: "job-1", command: "python -m unittest" }]);
 	check("refusal names the running job", text.includes("job-1"));
-	check("refusal states the handoff", /end your turn/i.test(text));
+	// The refusal must point at the action that does the waiting, not just forbid the sleep. The old
+	// wording said "end your turn" three different ways and the measured session still slept 346
+	// times; an instruction naming `jobs wait` is what a model can act on.
+	check("refusal points at `jobs wait`", /jobs.*action.*wait/i.test(text), text);
+	check("refusal says the job's completion wakes you", /wake/i.test(text), text);
 }
 
 // ---------------------------------------------------------------- 2. grace window
@@ -75,7 +72,7 @@ console.log("\n2. grace window releases the turn");
 	const store = new JobStore(
 		{
 			sessionId: () => "test",
-			wake: (_record, text) => woke.push(text),
+			wake: (_records, text) => woke.push(text),
 			log: () => {},
 		},
 		root,
@@ -154,7 +151,8 @@ console.log("\n4. wake text");
 	const store = new JobStore({ sessionId: () => "test3", wake: (_r, t) => woke.push(t), log: () => {} }, root);
 	const ops = createJobkeeperOperations({ store, graceMs: 300 } as never);
 	await ops.exec("sleep 3", process.cwd(), { onData: () => {} });
-	await new Promise((r) => setTimeout(r, 3500));
+	// The store holds a completion for the coalesce window so a burst becomes one wake.
+	await new Promise((r) => setTimeout(r, 3500 + WAKE_COALESCE_MS));
 	check("one wake per job", woke.length === 1, `got ${woke.length}`);
 	const text = woke[0] ?? "";
 	check("wake carries a pointer, not a summary", /log:/.test(text) && text.length < 700, `${text.length} chars`);
@@ -174,6 +172,7 @@ console.log("\n4b. the tool's timeout survives the handoff");
 	await ops.exec("sleep 10; echo never", process.cwd(), { onData: () => {}, timeout: 2 });
 	check("job starts out running", store.running().length === 1);
 	for (let i = 0; i < 50 && store.running().length > 0; i++) await new Promise((r) => setTimeout(r, 100));
+	await new Promise((r) => setTimeout(r, WAKE_COALESCE_MS + 200));
 	const record = store.all()[0];
 	check("the timeout still fires after handoff", record?.state === "timeout", `state=${record?.state}`);
 	check("a timed-out job is not left running", store.running().length === 0);
@@ -395,5 +394,4 @@ console.log("\n4f. a runaway command cannot fill the disk");
 	rmSync(root, { recursive: true, force: true });
 }
 
-console.log(failures === 0 ? "\nall checks pass" : `\n${failures} FAILED`);
-process.exit(failures === 0 ? 0 : 1);
+done("core");

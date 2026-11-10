@@ -17,6 +17,7 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { getPowerShellConfig, getShellConfig } from "@earendil-works/pi-coding-agent";
 import type { JobStore } from "./jobstore.ts";
 import { killTree } from "./kill.ts";
@@ -42,6 +43,21 @@ export const DEFAULT_POWERSHELL_GRACE_MS = 10_000;
  */
 const EARLY_OUTPUT_CAP_BYTES = 4 * 1024 * 1024;
 
+/**
+ * Per-call execution flags.
+ *
+ * pi's bash tool calls `operations.exec(command, cwd, options)` with a fixed option set that has no
+ * room for an extension-only flag, and tool calls from one assistant message run in parallel. A
+ * module-level variable would let two concurrent calls read each other's flag; the async context
+ * does not, because `execute()` and `exec()` are on the same await chain.
+ */
+const execFlags = new AsyncLocalStorage<{ background?: boolean }>();
+
+/** Run a tool call with the flags that `exec()` should see for it. */
+export function runWithExecFlags<T>(flags: { background?: boolean }, fn: () => Promise<T>): Promise<T> {
+	return execFlags.run(flags, fn);
+}
+
 export interface ExecOptions {
 	/** Receives stdout and stderr chunks, already merged, exactly as pi's bash tool expects. */
 	onData: (data: Buffer) => void;
@@ -49,6 +65,14 @@ export interface ExecOptions {
 	/** Seconds, from the tool's `timeout` parameter. */
 	timeout?: number;
 	env?: NodeJS.ProcessEnv;
+	/**
+	 * Hand off immediately instead of racing the grace window.
+	 *
+	 * For a command the model already knows is long-lived (`vite dev`, a Jenkins build, a resident
+	 * server). Racing the grace there is not wrong, just wasted: measured on a 220-job session, p50
+	 * job duration was 18.4 s, so most of those 5 s waits bought nothing.
+	 */
+	background?: boolean;
 }
 
 export interface ExecResult {
@@ -150,6 +174,7 @@ export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner
 	const now = deps.now ?? Date.now;
 	return {
 		async exec(command: string, cwd: string, options: ExecOptions): Promise<ExecResult> {
+			const background = options.background ?? execFlags.getStore()?.background ?? false;
 			const child = spawner.spawn(command, cwd, options.env);
 
 			// Output is streamed straight through while we are still in the grace window, so a
@@ -179,7 +204,7 @@ export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner
 				exitOf(child),
 				abortOf(options.signal),
 				timeoutOf(options.timeout),
-				graceOf(graceMs),
+				background ? Promise.resolve<Outcome>({ kind: "grace" }) : graceOf(graceMs),
 			]);
 
 			if (outcome.kind === "exited") return { exitCode: outcome.exitCode };
@@ -206,7 +231,8 @@ export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner
 				command,
 				cwd,
 				child,
-				startedAt: now() - graceMs,
+				// With `background` the handoff is immediate, so the job starts now, not one grace ago.
+				startedAt: background ? now() : now() - graceMs,
 				onData: options.onData,
 				// Everything already emitted goes into the log too, so the file the pointer names
 				// really is the full output and not just the post-handoff remainder.
@@ -214,7 +240,9 @@ export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner
 				...(options.timeout && options.timeout > 0 ? { timeoutMs: options.timeout * 1000 } : {}),
 			});
 			// The pointer reaches the model as this tool call's output.
-			options.onData(Buffer.from(handoffText(job.id, command, deps.store.logPath(job.id))));
+			options.onData(
+				Buffer.from(handoffText(job.id, command, deps.store.logPath(job.id), options.timeout)),
+			);
 			// Exit 0 on purpose: the tool call succeeded, it just did not finish the work. A non-zero
 			// code would make the model treat a healthy handoff as a failure and retry the command.
 			return { exitCode: 0 };
@@ -298,15 +326,23 @@ function signalNumber(signal: string): number {
  * and forward slashes make the exact string in the pointer runnable in the same shell that produced
  * the job.
  */
-export function handoffText(id: string, command: string, logPath: string): string {
+export function handoffText(id: string, command: string, logPath: string, timeoutSeconds?: number): string {
 	const oneLine = command.replace(/\s+/g, " ").trim();
 	const shown = oneLine.length > 88 ? `${oneLine.slice(0, 87)}…` : oneLine;
+	// The call's timeout still applies after the handoff, and the model cannot see that anywhere else.
+	// Measured: two jobs died at 121 s and the model read it as "the command failed" both times.
+	const deadline =
+		timeoutSeconds && timeoutSeconds > 0
+			? ` (killed by the call timeout at ${timeoutSeconds}s if still running)`
+			: "";
 	return [
 		``,
 		`Running in background as ${id} (${shown}).`,
 		`It reaches you when it ends: a steer at your next tool step, or a new turn once you have ended yours.`,
-		`Full output: ${shellReadablePath(logPath)}`,
-		`Do not poll it with tail, grep or sleep, and do not re-run it. If nothing else needs doing, end your turn.`,
+		`Full output: ${shellReadablePath(logPath)}${deadline}`,
+		// Points at the action instead of re-stating the prohibition. `do not re-run it` stays: that is
+		// about side effects, not about waiting, and `jobs wait` cannot prevent it.
+		`To wait: \`jobs\` with \`action: "wait"\`. Do not poll it, and do not re-run it.`,
 	].join("\n");
 }
 

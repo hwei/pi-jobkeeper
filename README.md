@@ -34,11 +34,14 @@ It **replaces pi's `bash` tool definition** but reuses pi's implementation, swap
 | Command finishes within 5 s | Identical to pi's bash: output, real exit code, truncation |
 | Still running after 5 s | Returns `Running in background as job-1 (…).`, process keeps going |
 | Job exits | One wake, at the next tool step of the current run, or as a new turn if the model settled |
-| Job exceeds the call's `timeout` | Killed, and the wake says it timed out |
+| Several jobs finish together | One coalesced wake (1.5 s window), not one per job |
+| Job exceeds the call's `timeout` | Killed, and the wake names the timeout that fired and the way out |
 | `sleep 100` while a job is running | Refused, with the reason and the handoff stated |
-| Model asks for job state | `jobs` tool: `list` every job, `log` the tail of one, `kill` a running one |
+| Model wants to wait | `jobs` with `action: "wait"`: returns at once, ends the turn, wake does the work |
+| Model asks for job state | `jobs` tool: `list` (bounded), `log`, `kill`, `wait` |
+| `bash { background: true }` | Handoff immediately, skipping the 5 s grace and the default timeout |
 | `pi -p` / `--mode json` | **Not registered at all.** No bash override, no tools |
-| Session shutdown | Running jobs are killed; logs are kept |
+| Session shutdown | Running jobs are killed and reaped; logs are kept |
 | `reload` | Job history is reloaded from the sidecars; a job that was running is re-registered as `aborted` and reported as unsupervised |
 | Log exceeds 4 MB | The file stops at the budget with a truncation marker; the in-memory tail keeps the newest lines |
 
@@ -50,14 +53,42 @@ The log is the **whole** run: output produced during the grace window is buffere
 
 ### The `jobs` tool
 
-It cannot start commands or wait for anything, so it never becomes a second way to run a command
-and never competes with `bash`. Three actions:
+It cannot start commands, so it never becomes a second way to run a command and never competes with
+`bash`. Four actions:
 
 ```
 list                              job-1  running 8s   sleep 15; echo job-done
+list state=running                only live jobs
+list all                          every job, including old finished ones
 log id=job-1 lines=40             job-1 exited 0 after 15s\nlog: /c/Users/…/job-1.log\n…tail…
 kill id=job-1                     Killed job-1: unverified. …
+kill id=job-1 force=true          …and kills the PIDs it left holding a port
+wait                              Waiting. 2 jobs are running: … Wake on: any job finishing, or the user speaking.
 ```
+
+`list` is bounded on purpose. Measured on a 220-job session, the model asked once and got 220 lines
+back — about 8k tokens of finished work it could not act on. Running jobs are always shown; the
+default limit (30) only ever applies to history, and the fold names the flag that reveals the rest.
+
+`wait` is the one non-action, and it exists because the prompt alone did not work. That same
+session produced 64 polling loops, 22 `sleep N; tail …` commands and exactly one `jobs` call, even
+though the system prompt said "never use `sleep`". Ending a turn without calling a tool does not
+feel like waiting to a model. `wait` gives it a legal, cheap action whose entire effect is "I am
+stopping now": it returns immediately, returns `terminate: true` so the run ends rather than
+inviting another assistant message, and the next job completion starts a fresh turn. With nothing
+running it says so — `No running jobs; nothing will wake you except the user` — rather than
+implying that a wake is coming.
+
+### The prompt points at the action, not at the prohibition
+
+Once `wait` existed, the repeated "do not poll / never sleep / end your turn" lines were dead
+weight: they described a state the model could not reach through a tool. Measured, five separate
+places said it (both shell tools, the handoff pointer, the jobs tool, the sleep refusal) and the
+session still slept 346 times. Prompt guidelines now name `jobs` with `action: "wait"` instead of
+restating the ban.
+
+One prohibition survives, and for a different reason: `do not re-run the command` in the handoff
+pointer is about side effects, not about waiting. `jobs wait` cannot prevent a duplicate `adb push`.
 
 The tail is the newest output: the live ring if the process has any, the file otherwise, so it still
 answers after a reload — which is exactly when a model is most likely to ask. `reconcile()`
@@ -67,6 +98,50 @@ registers the sidecars it finds, so a `jobs log` after a reload resolves instead
 A finished job's `after Ns` is how long it ran, frozen when it ended. It does not grow with the
 time since. A job recorded before that field existed reports `(duration unknown)` rather than
 inventing `after 0s`.
+
+### Wake coalescing and tail dedupe
+
+Two jobs' completions used to be two messages, and each message is a tool-step boundary. Measured:
+221 wakes for 220 jobs, with a build, its `adb push` and its screenshot routinely landing in the
+same second. Completions now sit in a 1.5 s window and are delivered as one message:
+
+```
+3 jobs finished:
+[job-7] exited 0 after 18s
+[job-8] exited 0 after 41s
+[job-9] exited 1 after 12s
+command: … | … | …
+log: /c/Users/…/job-9.log
+last output:
+  error TS2322: …
+[job-7] log: /c/Users/…/job-7.log
+[job-8] log: /c/Users/…/job-8.log
+Look at job-9 before replying. Nothing else here needs a response.
+```
+
+A clean job in a batch gets its log path, not a tail. A failing one gets the detail.
+
+A wake also no longer repeats output an earlier wake already showed. Those 51 repeated `ok` wakes
+in the measured session came from 51 *different* jobs each running `tail -3` on the same file, so a
+per-job cursor would not have caught them; the store remembers the lines it has printed. When
+everything in the tail was already shown, the wake says `no new output` instead of printing it
+again.
+
+### Timeout attribution
+
+`timed out after 121s and was killed` was read twice as "the command itself failed". The number
+that mattered — that this was the injected 120 s default, not the command — was not in the message.
+It is now:
+
+```
+[job-164] timed out after 121s (call timeout 120s; the rest was the kill) — pass a larger timeout or split the wait and was killed
+```
+
+The handoff pointer carries the same deadline, since it is otherwise invisible to the model:
+
+```
+Full output: /c/Users/…/job-164.log (killed by the call timeout at 120s if still running)
+```
 
 ## Interaction with the local `tool_call` guards
 
@@ -131,14 +206,29 @@ Not `~/.pi/jobs`: the npm package `pi-jobs` uses that path for an unrelated mark
 
 ## Tests
 
+The suite is split by subject, because each file fails for a different reason and a 118-check file
+that takes 35 s tells you less than three that name their own area.
+
 ```sh
-bun run tests/smoke.ts     # 39 checks: detection, grace, exit codes, wake, jobs tool
-bun run tests/compat.ts    # this machine's documented shell traps
+bun run tests/smoke.ts      # core: pure-wait detection, grace, exit codes, wake, reload, log budget
+bun run tests/wait.ts       # `jobs wait`, wake coalescing, tail dedupe, timeout attribution, list bound
+bun run tests/survivors.ts  # the Windows orphan heuristic (mostly: what it must NOT claim)
+bun run tests/compat.ts     # this machine's documented shell traps
 ```
 
 `smoke.ts` covers pure-wait detection in every spelling, the grace window releasing the turn, the
-real exit code surviving, the log existing at handoff, the printed path being runnable, and the
-`jobs` tool's list/log paths.
+real exit code surviving, the log existing at handoff and containing the whole run, the printed path
+being runnable, and the `jobs` tool's list/log paths plus the reload recovery path.
+
+`wait.ts` pins the control-flow change. `jobs wait` must return `terminate: true` — without it pi
+makes another request with the wait text in context and the model talks instead of stopping — must
+not claim it waited, and must say `nothing will wake you except the user` when nothing is running
+rather than implying a wake is coming.
+
+`survivors.ts` is a heuristic that can kill processes, so most of it asserts the negatives: a
+heredoc XML payload containing `&amp;` is not a backgrounded command, a quoted `&` is not one, a
+process that predates the job is not its child, the same script on a different port is a different
+server, and a pid owned by a live job is never claimed by another job.
 
 `compat.ts` runs the specific traps `~/.pi/agent/AGENTS.md` records — backslash loss, the POSIX
 drive-path form, exit-code fidelity, a `shellCommandPrefix`-shaped prologue, UTF-8 through the pipe,
@@ -152,10 +242,63 @@ echo F:\temp  ->  "F:temp"        <- the documented trap, still real
 
 That line is why the pointer prints `/c/Users/…` rather than `C:\Users\…`.
 
+## Windows: survivors after a kill
+
+`taskkill /F /T` walks recorded parent pids, so a child that re-parented past the shell is
+invisible to it — and it still exits 0. That is why `killTree` returns `unverified` rather than
+claiming success. But `unverified` was only honest, not actionable. Measured on a 220-job session:
+`job-54` timed out holding `:8766`, and the model then spent a manual `Get-NetTCPConnection` +
+`Stop-Process` hunt per verification round, five PIDs deep. Four more jobs of the shape
+`(nohup python serve_overlay.py … &)` exited 0 and left the server behind too.
+
+So a command that can detach is scanned after it finishes. The wake carries one line with the action
+in it, not a pid dump:
+
+```
+[job-54] exited 0 after 5s
+log: /c/Users/…/job-54.log
+⚠ :8766 still held by 61776 — `jobs kill job-54 force=true`
+Look at job-54 before replying.
+```
+
+`jobs log` still shows the full pid and command line for a reader who needs to judge *what* it is.
+
+### Two tiers, because the cheap one is usually enough
+
+Orphans in practice hold a **port** — that is what makes them painful. And the two ways to find them
+differ 20x in cost, measured on this machine:
+
+| lookup | measured |
+|---|---|
+| `netstat -ano -p TCP` | **54 ms** |
+| `Get-CimInstance Win32_Process \| ConvertTo-Json` | **1094 ms** |
+
+So a command that names a port (`--port 8766`, `--port=8766`, `PORT=3000`, `127.0.0.1:8080`) gets a
+`netstat` lookup for that port only, and a hit is answered with the pid. A lookup that finds nothing
+is a real answer: the thing this job would have held is not held, so the process table is not
+consulted at all. Only a detachable command with no declared port falls back to the full table — the
+`nohup`-with-no-port case, or a port passed through a variable that cannot be resolved.
+
+Measured on the 220-job session: 22 candidates by the detach test, 13 of which declare a port, so
+most take the 54 ms path. Before `stripInertText`, 9 of those 22 were Python heredocs containing
+`&amp;` — 1.1 s each, to look for a process that never existed.
+
+The scan is conservative: **two** distinctive command tokens must match (launchers, builtins, flag
+names and bare repo paths do not count), a process older than the job is never claimed, and PIDs
+owned by a live job are excluded. A false positive would kill a sibling server; a false negative is
+what already happened.
+
+The real fix is a Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`), which
+needs a native addon or an install-time helper. That is still open.
+
 ## Limits
 
 - A job adopted after a reload has no `ChildProcess`, so it cannot be signalled and its exit code is
   unknown. It says so instead of guessing.
+- Survivor detection is a command-line heuristic, not a job object. It will miss a child whose
+  command line shares fewer than two tokens with the job's, and `kill force` trusts it.
+- `background: true` is the one way a call has no default timeout. It is a separate field, visible
+  in the transcript, and the model only gets it after its own job id comes back.
 - No TUI panel. `jobs` state is on disk and in the wake.
 - No stall detection. A legitimately quiet 60 s compile is not an error, and reporting it costs a
   full run each time.

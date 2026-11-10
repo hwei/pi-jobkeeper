@@ -13,6 +13,11 @@
  * 2. A finished job is reported once. `delivered` is persisted before the message is sent, so a
  *    reload between the two cannot double-report. Over-reporting is not a cosmetic problem: every
  *    extra wake is a full run paying for the system prompt and the whole transcript.
+ *
+ *    That ordering is now kept at *delivery* rather than at the job's exit, because completions sit
+ *    in a coalesce window before they are sent. Marking at exit would lose a job for good if the
+ *    process died inside the window; `reconcile()` picks up a terminal record whose `delivered` is
+ *    still false and says so.
  */
 
 import {
@@ -32,6 +37,9 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { killTree, type KillOutcome, type KillVerdict } from "./kill.ts";
 import { shellReadablePath } from "./operations.ts";
+import { mayHaveDetached, scanSurvivors, killSurvivors, type ProcessSurvivor } from "./survivors.ts";
+
+export type { ProcessSurvivor };
 
 /** Where jobs live. Deliberately not `~/.pi/jobs` — `pi-jobs` (npm) uses that path for its own
  * marker-file protocol, and the two would fight over the same directory. */
@@ -54,6 +62,14 @@ export interface JobRecord {
 	delivered: boolean;
 	/** Set when the tool's `timeout` expired rather than the command finishing. */
 	timedOut?: boolean;
+	/**
+	 * The call's own `timeout` in ms, kept for attribution.
+	 *
+	 * Measured: `timed out after 121s and was killed` was read twice by the model as "the command
+	 * itself failed". The number it needed — that this was the injected 120 s default, not the
+	 * command — was nowhere in the message.
+	 */
+	timeoutMs?: number;
 	/** A kill is in flight; the child's own exit handler must not report it as a natural exit. */
 	killing?: boolean;
 	/** Line count, for the pointer text. */
@@ -68,6 +84,15 @@ export interface JobRecord {
 	endedAt?: number;
 	/** Set once the log file hit its byte budget and stopped accepting output. */
 	logTruncated?: boolean;
+	/**
+	 * Processes still alive after the job was declared finished.
+	 *
+	 * Measured on a 220-job session: `(nohup python Tools/device_debug/serve_overlay.py … &)` jobs
+	 * exited 0 and left the server holding :8766, and the one job that did time out left it too. The
+	 * model then spent a manual `Get-NetTCPConnection` + `Stop-Process` hunt per round, five PIDs
+	 * deep. `unverified` was honest but not actionable; this is.
+	 */
+	survivors?: ProcessSurvivor[];
 }
 
 export interface AdoptInput {
@@ -94,12 +119,26 @@ export interface AdoptInput {
 }
 
 export interface StoreDeps {
-	/** Sends the completion to the model. Must use `deliverAs: "steer"`. */
-	wake(record: JobRecord, text: string): void;
+	/**
+	 * Sends one or more completions to the model. Must use `deliverAs: "steer"`.
+	 *
+	 * Takes a batch because completions arrive in bursts: a build, an `adb screencap` and a PIL
+	 * check routinely finish inside the same second, and each separate steer costs a tool-step
+	 * boundary. Measured on a 220-job session: 221 wakes for 220 jobs, and 3 in a row on the same
+	 * second was common.
+	 */
+	wake(records: readonly JobRecord[], text: string): void;
 	/** Session id, so two sessions do not share a job namespace. */
 	sessionId(): string;
 	/** Kill every job still running. Called on session shutdown. */
 	log?(message: string): void;
+	/** Workspace-wide forward declaration comment for the test seam. */
+}
+
+/** Extra store options. Mostly a test seam for the coalesce window. */
+export interface StoreOptions {
+	/** How long a burst of completions is held so it becomes one wake. Default 1.5 s. */
+	coalesceMs?: number;
 }
 
 /**
@@ -126,6 +165,21 @@ export function describeDuration(job: JobRecord): string {
 	return `${label} after ${seconds}s`;
 }
 
+/** `1234 (serve_overlay.py --port 8766), 5678 (…)`, safe to put in front of a model. */
+/**
+ * One line naming what survived, for a tool result. Keeps the pid and the command line, because a
+ * human/model deciding whether to kill it needs to know *what* it is. Short enough to be cheap.
+ */
+export function describeSurvivors(survivors: readonly ProcessSurvivor[]): string {
+	return survivors
+		.map((p) =>
+			p.port !== undefined
+				? `${p.pid} (on :${p.port})`
+				: `${p.pid} (${p.command.replace(/\s+/g, " ").slice(0, 80)})`,
+		)
+		.join(", ");
+}
+
 /**
  * Bounded so a runaway command cannot fill the disk.
  *
@@ -137,6 +191,18 @@ export function describeDuration(job: JobRecord): string {
  */
 export const MAX_LOG_BYTES = 4 * 1024 * 1024;
 const MAX_LINES = 2_000;
+
+/**
+ * How long finished jobs are held so a burst becomes one wake.
+ *
+ * Long enough to catch the common `build && push && screencap` triple (measured gaps of a few
+ * hundred ms), short enough that a lone finishing job is still announced promptly — the single-job
+ * case is the p50, at 18.4 s of work, so 1.5 s of extra latency is noise against it.
+ */
+export const WAKE_COALESCE_MS = 1_500;
+
+/** Default number of finished jobs `jobs list` shows before folding the rest. */
+export const DEFAULT_LIST_LIMIT = 30;
 /** How much of the end of a log `tail` reads. Bounds the read, not just the result. */
 const TAIL_READ_BYTES = 256 * 1024;
 
@@ -150,13 +216,23 @@ export class JobStore {
 	private readonly pending = new Map<string, string>();
 	/** Per-job timeout timers, cleared when the job ends. */
 	private readonly timeouts = new Map<string, NodeJS.Timeout>();
+	/** Finished jobs whose wake has not been delivered yet, so a burst becomes one message. */
+	private pendingWakes: JobRecord[] = [];
+	private wakeTimer: NodeJS.Timeout | undefined;
+	/**
+	 * Orphan scans still running. A wake waits for them: the first thing the model does with a
+	 * "job finished" is ask whether the thing it started is still holding a port.
+	 */
+	private scansInFlight = 0;
 	private readonly deps: StoreDeps;
 	private readonly root: string;
+	private readonly coalesceMs: number;
 	private nextId = 1;
 
-	constructor(deps: StoreDeps, root = defaultRoot()) {
+	constructor(deps: StoreDeps, root = defaultRoot(), options: StoreOptions = {}) {
 		this.deps = deps;
 		this.root = root;
+		this.coalesceMs = options.coalesceMs ?? WAKE_COALESCE_MS;
 	}
 
 	/** Directory for the current session, created on demand. */
@@ -186,6 +262,7 @@ export class JobStore {
 			exitCode: null,
 			delivered: false,
 			lines: 0,
+			...(input.timeoutMs && input.timeoutMs > 0 ? { timeoutMs: input.timeoutMs } : {}),
 		};
 		this.jobs.set(id, record);
 		this.children.set(id, input.child);
@@ -303,7 +380,7 @@ export class JobStore {
 	}
 
 	/** Mark a job terminal and wake the model exactly once. */
-	private finish(id: string, state: JobState, exitCode: number | null): void {
+	private finish(id: string, state: JobState, exitCode: number | null, options: { skipScan?: boolean } = {}): void {
 		const record = this.jobs.get(id);
 		if (!record || record.state !== "running") return;
 		record.state = state;
@@ -317,10 +394,99 @@ export class JobStore {
 		}
 		this.persist(record);
 		if (record.delivered) return;
-		record.delivered = true;
-		this.persist(record);
-		this.deps.wake(record, this.wakeText(record));
+		// `delivered` is deliberately NOT set here. It used to be, because the wake was sent
+		// synchronously right afterwards and the persist was what made a reload between the two
+		// unable to double-report. The wake now waits in a coalesce window, so marking it delivered
+		// here would lose it for good if the process died inside that window: `reconcile()` skips
+		// any record whose `delivered` is true. It is marked in `flushWakes()`, still before the
+		// message is sent, which keeps the original guarantee and adds none of that risk.
+		// A `kill()` already scanned before calling this; scanning twice would pay for the same answer
+		// twice and could overwrite a `kill … force` result with a pre-kill `found` list.
+		if (!options.skipScan && mayHaveDetached(record.command)) {
+			this.scansInFlight++;
+			void scanSurvivors({
+				command: record.command,
+				startedAt: record.startedAt,
+				excludePids: this.livePids(),
+			})
+				.then((survivors) => {
+					if (survivors.length === 0) return;
+					record.survivors = survivors;
+					this.persist(record);
+				})
+				.catch(() => {})
+				.finally(() => {
+					this.scansInFlight--;
+					this.scheduleFlush();
+				});
+		}
+		this.enqueueWake(record);
 	}
+
+	/** Pids still owned by a live job, so one job's scan never claims another job's child. */
+	private livePids(): Set<number> {
+		const pids = new Set<number>();
+		for (const child of this.children.values()) if (child.pid) pids.add(child.pid);
+		return pids;
+	}
+
+	/**
+	 * Hold a finished job for a moment, then announce everything that finished in that window at once.
+	 *
+	 * One steer per job means one tool-step boundary per job. Measured on a 220-job session: a build,
+	 * its `adb` push and its screenshot almost always landed together, and three separate wakes for one
+	 * logical step cost three round trips. Bursts become one message; a lone job waits only the window
+	 * (1.5 s) that any other job could have joined.
+	 */
+	private enqueueWake(record: JobRecord): void {
+		this.pendingWakes.push(record);
+		this.scheduleFlush();
+	}
+
+	/** Start the coalesce timer once nothing is still being found out about the batch. */
+	private scheduleFlush(): void {
+		if (this.pendingWakes.length === 0) return;
+		// An orphan scan takes about a second; flushing before it lands would announce a job without
+		// the survivors the model is about to need.
+		if (this.scansInFlight > 0) return;
+		this.wakeTimer ??= setTimeout(() => this.flushWakes(), this.coalesceMs);
+		// Unref'd: a pending coalesce window must not hold the process open.
+		this.wakeTimer.unref?.();
+	}
+
+	/**
+	 * Deliver every held completion as one message, returning how many were delivered.
+	 *
+	 * A truthful count matters to `jobs wait`: "nothing will wake you" is wrong if a completion is
+	 * sitting in the coalesce window right now.
+	 */
+	flushWakes(): number {
+		if (this.wakeTimer) {
+			clearTimeout(this.wakeTimer);
+			this.wakeTimer = undefined;
+		}
+		const batch = this.pendingWakes;
+		this.pendingWakes = [];
+		if (batch.length === 0) return 0;
+		// Persist before sending, so a reload in between cannot re-report. This is the same ordering
+		// the per-job path always had; only the moment moved, from the job's exit to the delivery.
+		for (const record of batch) {
+			record.delivered = true;
+			this.persist(record);
+		}
+		this.deps.wake(batch, this.wakeText(batch));
+		return batch.length;
+	}
+
+	/**
+	 * Lines already shown in a previous wake this session.
+	 *
+	 * Measured on a 220-job session: 51 wakes ended with the same `ok`, 15 with the same `shot`.
+	 * Those jobs were each `… ; tail -3 <same log>` — the job differed, the three lines did not. A
+	 * per-job cursor cannot see that, because every job is new; the transcript can. Same rule as
+	 * `jobs list`, applied to the tail: say it once.
+	 */
+	private shownWakeLines = new Set<string>();
 
 	/**
 	 * The wake. A pointer, not a summary: the model reads the log if it needs the detail.
@@ -328,39 +494,156 @@ export class JobStore {
 	 * A clean exit is news, not a summons, so it says so — otherwise every finished job invites a
 	 * written reply and a batch of test runs drags a full report out of an idle model.
 	 */
-	wakeText(record: JobRecord): string {
-		const seconds = Math.round((Date.now() - record.startedAt) / 1000);
-		const state =
-			record.state === "exited"
-				? record.exitCode === 0
-					? `exited 0 after ${seconds}s`
-					: `exited ${record.exitCode} after ${seconds}s`
-				: record.state === "timeout"
-					? `timed out after ${seconds}s and was killed`
-					: `${record.state} after ${seconds}s`;
-		const killNote = record.killVerdict === "unverified" ? " (kill unverified: Windows cannot see a re-parented child)" : "";
-		const truncNote = record.logTruncated ? "\n(log truncated at the size budget; newer output is in the tail below and in the tool transcript)" : "";
-		const tail = this.snapshot(record.id).slice(-12);
-		const body = tail.length ? `\nlast output:\n${tail.map((line) => `  ${line}`).join("\n")}` : "";
-		const needsWork = record.state !== "exited" || record.exitCode !== 0;
-		const closing = needsWork
-			? `Look at ${record.id} before replying. Nothing else here needs a response.`
-			: "No reply needed — nothing here changes what you were doing. Do not summarise this wake.";
+	wakeText(records: readonly JobRecord[]): string {
+		if (records.length === 1) return this.singleWakeText(records[0]!);
+
+		// A burst: a build, its push and its screenshot. One line each with its own command, then the
+		// detail of whichever ones need looking at. A clean job in a batch gets its log path, not a
+		// tail — that is what kept three full wake messages per verification step.
+		//
+		// The command stays on its own job's line rather than in one joined `command:` row: a batch of
+		// three with a single `a | b | c` line leaves the model unable to tell which failed.
+		const header = records
+			.map(
+				(record) =>
+					`[${record.id}] ${this.stateLine(record)}\n  ${record.command.replace(/\s+/g, " ").slice(0, 100)}`,
+			)
+			.join("\n");
+		const needsWork = records.filter((record) => this.needsWork(record));
+		const detail = needsWork.map((record) => this.detailBlock(record)).join("\n");
+		const clean = records.filter((record) => !this.needsWork(record));
+		const paths = clean
+			.map((record) => `[${record.id}] log: ${shellReadablePath(this.logPath(record.id))}`)
+			.join("\n");
+		const closing = needsWork.length
+			? `Look at ${needsWork.map((record) => record.id).join(", ")} before replying. Nothing else here needs a response.`
+			: `No reply needed — nothing here changes what you were doing. Do not summarise this wake.`;
 		return [
-			`[${record.id}] ${state}${killNote}`,
-			`command: ${record.command.replace(/\s+/g, " ").slice(0, 160)}`,
-			`log: ${shellReadablePath(this.logPath(record.id))}${truncNote}${body}`,
+			`${records.length} jobs finished:`,
+			header,
+			...(detail ? [detail] : []),
+			...(paths ? [paths] : []),
 			closing,
 		].join("\n");
 	}
 
-	/** Stop one job. Used by the model, by the timeout, and by shutdown. */
-	async kill(id: string, reason: "killed" | "timeout" = "killed"): Promise<KillOutcome> {
+	private singleWakeText(record: JobRecord): string {
+		const body = this.detailBlock(record);
+		const closing = this.needsWork(record)
+			? `Look at ${record.id} before replying. Nothing else here needs a response.`
+			: "No reply needed — nothing here changes what you were doing. Do not summarise this wake.";
+		return [
+			`[${record.id}] ${this.stateLine(record)}`,
+			`command: ${record.command.replace(/\s+/g, " ").slice(0, 160)}`,
+			...(body ? [body] : [`log: ${shellReadablePath(this.logPath(record.id))}`]),
+			closing,
+		].join("\n");
+	}
+
+	/**
+	 * One line of state, with the reason when there is one.
+	 *
+	 * `timed out after 121s and was killed` cost the model two misdiagnoses: it read the number as
+	 * the command's own limit and concluded the command had failed. The timeout that fired was the
+	 * injected 120 s default, which the model never chose and could not see.
+	 */
+	private stateLine(record: JobRecord): string {
+		const seconds = Math.round(((record.endedAt ?? Date.now()) - record.startedAt) / 1000);
+		const killNote =
+			record.killVerdict === "unverified" ? " (kill unverified: Windows cannot see a re-parented child)" : "";
+		if (record.state === "timeout") {
+			const limit = record.timeoutMs ? Math.round(record.timeoutMs / 1000) : undefined;
+			// The elapsed time includes the kill's own grace, so it can read as longer than the limit
+			// — `timed out after 2s (call timeout 1s)` looks like a contradiction until it says why.
+			const why = limit
+				? ` (call timeout ${limit}s; the rest was the kill) — pass a larger timeout or split the wait`
+				: " — pass a larger timeout or split the wait";
+			return `timed out after ${seconds}s${why} and was killed${killNote}`;
+		}
+		if (record.state === "exited") return `exited ${record.exitCode} after ${seconds}s${killNote}`;
+		return `${record.state} after ${seconds}s${killNote}`;
+	}
+
+	private needsWork(record: JobRecord): boolean {
+		// A job that exited 0 while leaving a server holding a port is not done work: the next
+		// verification round will fail on that port. Measured: five such jobs in one session.
+		if (record.survivors?.length) return true;
+		return record.state !== "exited" || record.exitCode !== 0;
+	}
+
+	/** Log path, truncation note, survivors, and the part of the tail nobody has seen yet. */
+	private detailBlock(record: JobRecord): string {
+		const truncNote = record.logTruncated
+			? "\n(log truncated at the size budget; newer output is in the tail below and in the tool transcript)"
+			: "";
+		const lines: string[] = [`log: ${shellReadablePath(this.logPath(record.id))}${truncNote}`];
+		if (record.survivors?.length) {
+			// The reason the port stayed busy: `taskkill /T` cannot see these, and `unverified` alone
+			// only tells the model that something might be there, not what to do about it.
+			//
+			// A port the model can act on: 55 characters that end in the command that fixes it.
+			// The pid and command line are still available via `jobs log`, which is where a reader
+			// who needs to judge *what* the survivor is will look anyway.
+			const ports = record.survivors.map((p) => p.port).filter((port) => port !== undefined);
+			if (ports.length > 0) {
+				const held = ports.map((port) => `:${port}`).join(", ");
+				lines.push(
+					`⚠ ${held} still held by ${record.survivors.map((p) => p.pid).join(", ")}` +
+						` — \`jobs kill ${record.id} force=true\``,
+				);
+			} else {
+				lines.push(`survivors: ${describeSurvivors(record.survivors)} — \`jobs kill ${record.id} force=true\``);
+			}
+		}
+		const tail = this.unseenTail(record);
+		if (tail.length) lines.push(`last output:\n${tail.map((line) => `  ${line}`).join("\n")}`);
+		else if (this.snapshot(record.id).length > 0) {
+			// Not silence: every line was already shown by an earlier wake. Saying so is the whole
+			// point of the dedupe — otherwise the model re-reads the same three lines gratuitously.
+			lines.push("no new output (everything in the tail was already shown)");
+		}
+		return lines.join("\n");
+	}
+
+	/**
+	 * The newest lines, minus anything an earlier wake already showed.
+	 *
+	 * An empty array with a non-empty log is not silence: it means every line was already shown, and
+	 * the caller says so rather than printing the same three lines for the fifteenth time.
+	 */
+	private unseenTail(record: JobRecord): string[] {
+		const seen = this.snapshot(record.id).slice(-12);
+		const fresh = seen.filter((line) => !this.shownWakeLines.has(line));
+		for (const line of fresh) this.shownWakeLines.add(line);
+		// Bounded: a session with 220 jobs must not accumulate every line it ever printed.
+		if (this.shownWakeLines.size > 4_000) {
+			const kept = [...this.shownWakeLines].slice(-2_000);
+			this.shownWakeLines = new Set(kept);
+		}
+		return fresh;
+	}
+
+	/**
+	 * Stop one job. Used by the model, by the timeout, and by shutdown.
+	 *
+	 * `force` also kills whatever the command left behind. It has to be a choice, not the default:
+	 * the survivor test is a heuristic on the command line, and a false positive would kill a
+	 * sibling server that the model is still using.
+	 */
+	async kill(id: string, reason: "killed" | "timeout" = "killed", force = false): Promise<KillOutcome> {
 		const child = this.children.get(id);
 		const record = this.jobs.get(id);
 		if (!record) return { verdict: "unconfirmed", detail: `no job ${id}` };
 		if (record.state !== "running") return { verdict: "confirmed", detail: `${id} already ${record.state}` };
-		if (!child) return { verdict: "unconfirmed", detail: `no handle for ${id}` };
+		if (!child) {
+			// A job adopted after a reload has no handle. Its command may still be running, so a scan
+			// is exactly as useful here as after a normal kill.
+			const survivors = await this.collectSurvivors(record, force);
+			return {
+				verdict: "unconfirmed",
+				detail: `no handle for ${id}${survivors ? `; survivors: ${describeSurvivors(survivors)}` : ""}`,
+			};
+		}
 
 		// `killTree` waits out a grace period. During it the child's own `close` handler fires and
 		// would record "exited 1" — a lie, because this job is being killed on purpose. `killing`
@@ -368,13 +651,69 @@ export class JobStore {
 		record.killing = true;
 		const outcome = await killTree(child, "SIGTERM");
 		record.killVerdict = outcome.verdict;
-		this.finish(id, reason, null);
-		return outcome;
+		const survivors = await this.collectSurvivors(record, force);
+		this.finish(id, reason, null, { skipScan: true });
+		if (!survivors || survivors.length === 0) return outcome;
+		return {
+			verdict: survivors.length > 0 && force ? "unconfirmed" : outcome.verdict,
+			detail: `${outcome.detail}; ${survivors.length} survivor(s): ${describeSurvivors(survivors)}`,
+		};
+	}
+
+	/**
+	 * Find (and with `force`, kill) what the command left behind, recording it on the record.
+	 *
+	 * Returns the survivors that are still alive after an optional kill. `undefined` means the scan
+	 * did not run: not Windows, or a command shape that cannot detach anything.
+	 */
+	private async collectSurvivors(record: JobRecord, force: boolean): Promise<ProcessSurvivor[] | undefined> {
+		if (!mayHaveDetached(record.command)) return undefined;
+		const found = await scanSurvivors({
+			command: record.command,
+			startedAt: record.startedAt,
+			excludePids: this.livePids(),
+		});
+		if (found.length === 0) return [];
+		const remaining = force ? await killSurvivors(found) : found;
+		record.survivors = remaining.length > 0 ? remaining : undefined;
+		this.persist(record);
+		return remaining;
+	}
+
+	/**
+	 * Scan a job that has already finished for processes it left behind, optionally killing them.
+	 *
+	 * The case this exists for: `job-54` timed out holding :8766, and the model's next move was
+	 * `Get-NetTCPConnection -LocalPort 8766` + a manual `Stop-Process` hunt, five pids deep. Asking
+	 * `jobs kill job-54 force` should answer that question instead.
+	 *
+	 * Returns a one-line report, or undefined when the command shape cannot detach anything.
+	 */
+	async reap(id: string, force: boolean): Promise<string | undefined> {
+		const record = this.jobs.get(id);
+		if (!record) return undefined;
+		const survivors = await this.collectSurvivors(record, force);
+		if (survivors === undefined) {
+			return "Its command cannot leave a detached process behind, so there is nothing to reap.";
+		}
+		if (survivors.length === 0) return "No survivors found.";
+		return force
+			? `${survivors.length} survivor(s) still alive after the kill: ${describeSurvivors(survivors)}`
+			: `survivors: ${describeSurvivors(survivors)} (pass force to kill them)`;
 	}
 
 	/** Everything still running, for `jobs list` and for the sleep guard. */
 	running(): JobRecord[] {
 		return [...this.jobs.values()].filter((job) => job.state === "running");
+	}
+
+	/**
+	 * Completions already finished but still held by the coalesce window.
+	 *
+	 * `jobs wait` must not say "nothing will wake you" while one of these is about to arrive.
+	 */
+	pendingWakeCount(): number {
+		return this.pendingWakes.length;
 	}
 
 	/**
@@ -432,16 +771,46 @@ export class JobStore {
 		}
 	}
 
-	/** One line per job, for the `jobs` tool's list action. */
-	listText(): string {
-		const jobs = this.all();
-		if (jobs.length === 0) return "No jobs this session.";
-		return jobs
-			.map((job) => {
-				const truncated = job.logTruncated ? " [log truncated]" : "";
-				return `${job.id}  ${describeDuration(job)}${truncated}  ${job.command.replace(/\s+/g, " ").slice(0, 70)}`;
-			})
-			.join("\n");
+	/**
+	 * One line per job, for the `jobs` tool's list action.
+	 *
+	 * Bounded by default: measured on a 220-job session, the model asked once and got 220 lines back
+	 * — about 8k tokens of finished work it could not act on. Running jobs are always shown; the
+	 * limit only ever applies to history.
+	 */
+	listText(options: { all?: boolean; runningOnly?: boolean; limit?: number } = {}): string {
+		const everything = this.all();
+		if (everything.length === 0) return "No jobs this session.";
+		const running = everything.filter((job) => job.state === "running");
+		if (options.runningOnly) {
+			return running.length === 0
+				? "No running jobs."
+				: running.map((job) => this.describeLine(job)).join("\n");
+		}
+
+		const line = (job: JobRecord) => this.describeLine(job);
+		if (options.all) return everything.map(line).join("\n");
+
+		const limit = Math.max(1, options.limit ?? DEFAULT_LIST_LIMIT);
+		// Recent first: the last N finished jobs are the ones still in the model's working memory.
+		const finished = everything.filter((job) => job.state !== "running");
+		const shownFinished = finished.slice(-limit);
+		const hidden = finished.length - shownFinished.length;
+		const shown = [...shownFinished, ...running];
+		const lines = shown.map(line);
+		if (hidden > 0) {
+			// Not just a count: the model needs to know how to get the rest without guessing.
+			lines.push(
+				`${hidden} older finished job${hidden === 1 ? "" : "s"} not shown (use \`jobs list all\` or \`jobs log job-N\`)`,
+			);
+		}
+		return lines.join("\n");
+	}
+
+	private describeLine(job: JobRecord): string {
+		const truncated = job.logTruncated ? " [log truncated]" : "";
+		const survivors = job.survivors?.length ? ` [${job.survivors.length} survivor(s)]` : "";
+		return `${job.id}  ${describeDuration(job)}${truncated}${survivors}  ${job.command.replace(/\s+/g, " ").slice(0, 70)}`;
 	}
 
 	all(): JobRecord[] {
@@ -452,15 +821,21 @@ export class JobStore {
 		return this.jobs.get(id);
 	}
 
-	/** Kill every running job. A session shutdown must not leave work writing to a repo. */
+	/**
+	 * Kill every running job. A session shutdown must not leave work writing to a repo.
+	 *
+	 * `force` here: the process is going away, so no sibling can still be relying on a survivor.
+	 */
 	async shutdown(): Promise<void> {
 		for (const id of [...this.children.keys()]) {
 			try {
-				await this.kill(id);
+				await this.kill(id, "killed", true);
 			} catch (error) {
 				this.deps.log?.(`could not stop ${id} at shutdown: ${(error as Error).message}`);
 			}
 		}
+		// Anything finished but still inside the coalesce window would otherwise never be announced.
+		this.flushWakes();
 	}
 
 	/** Write the sidecar so a later session can adopt what is still running. */
@@ -512,11 +887,23 @@ export class JobStore {
 						record.delivered = true;
 						this.persist(record);
 						this.deps.wake(
-							record,
+							[record],
 							`[${record.id}] was running when the session reloaded; it is no longer supervised.\n` +
 								`log: ${shellReadablePath(this.logPath(record.id))}\nCheck the log with \`jobs log ${record.id}\` before replying.`,
 						);
 					}
+				} else if (!record.delivered) {
+					// A finished job whose wake never left: the process died inside the coalesce window.
+					// It used to be marked `delivered` at the job's exit, so this state could not exist.
+					// Now that it can, dropping it silently would leave a pointer in the transcript that
+					// nothing ever speaks about.
+					record.delivered = true;
+					this.persist(record);
+					this.deps.wake(
+						[record],
+						`[${record.id}] finished before the last reload and its wake was never delivered.\n` +
+							`log: ${shellReadablePath(this.logPath(record.id))}\nCheck it with \`jobs log ${record.id}\` before replying.`,
+					);
 				}
 				// Registered either way: this is what makes the pointer in the wake resolvable.
 				this.jobs.set(record.id, record);

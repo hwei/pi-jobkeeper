@@ -13,18 +13,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { JobStore, describeDuration, type JobRecord } from "./jobstore.ts";
+import { JobStore, describeDuration, describeSurvivors, type JobRecord } from "./jobstore.ts";
 import {
 	bashSpawner,
 	createJobkeeperOperations,
 	DEFAULT_GRACE_MS,
 	DEFAULT_POWERSHELL_GRACE_MS,
 	powershellSpawner,
+	runWithExecFlags,
 	shellReadablePath,
 } from "./operations.ts";
 import { detectPureWait, pureWaitRefusal } from "./waitguard.ts";
 import {
-	applyTimeoutPolicy,
+	applyTimeoutPolicyToCall,
 	policyIsConfigured,
 	resolveTimeoutPolicy,
 	timeoutGuideline,
@@ -42,7 +43,9 @@ export interface JobkeeperOverrides {
 /** One result shape for the `jobs` tool, so both branches typecheck as one type. */
 interface JobsResult {
 	content: { type: "text"; text: string }[];
-	details: { action: "list" | "log" | "kill"; id: string };
+	details: { action: "list" | "log" | "kill" | "wait"; id: string };
+	/** `wait` only: end the run instead of inviting another assistant message. */
+	terminate?: boolean;
 }
 
 /** Modes that stay alive after a run. Print and JSON do not: the process ends with the prompt, so
@@ -83,7 +86,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		store ??= new JobStore(
 			{
 				sessionId: () => sessionId,
-				wake: (record, text) => deliver(record, text),
+				wake: (records, text) => deliver(records, text),
 				log,
 			},
 			overrides.root,
@@ -92,21 +95,27 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	};
 
 	/**
-	 * Hand a finished job to the model.
+	 * Hand one or more finished jobs to the model.
 	 *
 	 * `steer` is the whole point: a `followUp` is drained only after the agent loop ends, so a job
 	 * that finished mid-run was announced 148 s late and started an extra run afterwards (measured,
 	 * session 01a1aecd). A steer is drained at the next tool step of the same run, and when the
 	 * model has settled it starts a turn on its own.
+	 *
+	 * Takes a batch because the store coalesces completions that land together; `details` names every
+	 * job in it, so a reload can still resolve each pointer.
 	 */
-	const deliver = (record: JobRecord, text: string) => {
+	const deliver = (records: readonly JobRecord[], text: string) => {
 		if (shutDown || !ctxRef) return;
 		pi.sendMessage(
 			{
 				customType: "jobkeeper",
 				content: text,
 				display: true,
-				details: { id: record.id, state: record.state, exitCode: record.exitCode },
+				details: {
+					ids: records.map((record) => record.id),
+					states: records.map((record) => ({ id: record.id, state: record.state, exitCode: record.exitCode })),
+				},
 			},
 			{ triggerTurn: true, deliverAs: "steer" },
 		);
@@ -121,8 +130,10 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	 */
 	pi.on("tool_call", (event) => {
 		if (event.toolName !== "bash" && event.toolName !== "powershell") return;
-		const input = event.input as { timeout?: unknown };
-		input.timeout = applyTimeoutPolicy(input.timeout, timeoutPolicy);
+		const input = event.input as { timeout?: unknown; background?: unknown };
+		// A `background` call has no deadline unless the model named one: injecting the 120 s default
+		// would kill the `vite dev` the model just asked to keep running.
+		input.timeout = applyTimeoutPolicyToCall(input.timeout, timeoutPolicy, { background: input.background === true });
 	});
 
 	pi.on("session_start", async (event, ctx) => {
@@ -186,15 +197,40 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			description:
 				base.description +
 				` A command still running after ${Math.round(graceMs / 1000)} s returns a job id instead of blocking; ` +
-				"you are told when it ends.",
+				"you are told when it ends. Set `background: true` for a command you already know is long-lived " +
+				"(a dev server, a CI build): it becomes a job immediately instead of waiting out the grace.",
+			// `background` is an extension-only field. pi's base schema would reject it, so it is added
+			// here rather than passed through, and `exec` reads it from the async context.
+			//
+			// The whole schema is spread and only `properties` is extended. Building a fresh
+			// `Type.Object({...base.parameters.properties, …})` would drop `required`, and an
+			// `allOf`/`Intersect` would be legal JSON Schema that not every provider accepts for
+			// constrained sampling — a bash tool one provider rejects is a bash tool that is gone.
+			parameters: {
+				...base.parameters,
+				properties: {
+					...base.parameters.properties,
+					background: Type.Optional(
+						Type.Boolean({
+							description:
+								"Return a job id immediately instead of waiting out the grace. For dev servers and CI builds. " +
+								"No default timeout is applied unless you pass one.",
+						}),
+					),
+				},
+			},
 			promptGuidelines: [
 				...(base.promptGuidelines ?? []),
 				`A command still running after ${Math.round(graceMs / 1000)} s returns a job id and keeps running. Its completion reaches you as a steer at your next tool step, or a new turn once you have ended yours.`,
-				"Do not poll a job with tail, grep or sleep, and do not re-run it. If nothing else needs doing, end your turn.",
-				"Never use `sleep` to wait for something. Start the work and let the wake come to you.",
+				// One guideline now, pointing at an action. The old pair of "do not poll" / "never sleep"
+				// lines did not work: a 220-job session still produced 64 polling loops and 22 `sleep N;
+				// tail …` commands while the prompt said both things. An instruction to *do* something
+				// beats a prohibition when the model is about to invent a way to wait.
+				"When you need to wait, call `jobs` with `action: \"wait\"`. It returns at once and ends the turn; the wake brings you back. Do not poll with tail/grep/sleep, and do not re-run the command.",
 			],
-			async execute(toolCallId, params, signal, onUpdate, ctx) {
+			async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
 				ctxRef = ctx;
+				const params = rawParams as typeof rawParams & { background?: boolean };
 				// A wait for a job that is already running is refused rather than run: it would hold
 				// every completion, the next step and user input behind it, and end nothing.
 				const wait = detectPureWait(String(params.command ?? ""));
@@ -210,7 +246,12 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 						};
 					}
 				}
-				return base.execute(toolCallId, params, signal, onUpdate, ctx);
+				const { background: _background, ...forwarded } = params;
+				// The async context is the only way to get this flag to `exec`: the operations contract is
+				// pi's, and tool calls in one message run in parallel, so a module variable would race.
+				return runWithExecFlags({ background: params.background === true }, () =>
+					base.execute(toolCallId, forwarded as typeof rawParams, signal, onUpdate, ctx),
+				);
 			},
 		});
 	}
@@ -241,7 +282,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			promptGuidelines: [
 				...(base.promptGuidelines ?? []),
 				`A PowerShell command still running after ${Math.round(powershellGraceMs / 1000)} s returns a job id and keeps running. Its completion reaches you as a steer at your next tool step.`,
-				"Do not poll a job with tail, grep or sleep, and do not re-run it. Use `jobs` to inspect or kill it.",
+				"Do not poll with tail/grep/sleep, and do not re-run it. Use `jobs` to inspect, kill, or `wait`.",
 			],
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				ctxRef = ctx;
@@ -251,11 +292,17 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	}
 
 	/**
-	 * `jobs` — read-only state for a job the model already has a pointer to.
+	 * `jobs` — state for a job the model already has a pointer to, plus the one non-action: `wait`.
 	 *
-	 * This exists for the moment the pointer is not enough: `list` after a reload, `log` when the
-	 * wake's last few lines are not the part that matters. It deliberately cannot start anything, so
-	 * it never becomes an alternative way to run a command and never competes with `bash`.
+	 * `list`/`log`/`kill` exist for the moment the pointer is not enough: after a reload, or when
+	 * the wake's last few lines are not the part that matters. None of them starts anything, so this
+	 * never becomes an alternative way to run a command and never competes with `bash`.
+	 *
+	 * `wait` is different, and it is the whole reason the tool grew a fourth action. Measured on a
+	 * 220-job session: the model built 64 polling loops and 22 `sleep N; tail …` commands, and
+	 * called `jobs` exactly once. The prompt already said "do not poll, end your turn" and it did
+	 * not help, because ending a turn without calling a tool does not feel like waiting to a model.
+	 * `wait` gives it a cheap, legal action whose entire effect is "I am stopping now".
 	 */
 	function registerJobsTool(s: JobStore): void {
 		pi.registerTool({
@@ -263,27 +310,68 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			label: "Jobs",
 			description:
 				"Background jobs started by bash or powershell in this session. " +
-				"`list` shows them, `log` shows one job's tail, `kill` stops one that is still running. " +
-				"It cannot start commands or wait for anything.",
-			promptSnippet: "Inspect or kill background shell jobs",
+				"`list` shows them (running + the most recent finished), `log` shows one job's tail, " +
+				"`kill` stops one that is still running. `wait` ends your turn and lets the next job " +
+				"completion wake you. It cannot start commands.",
+			promptSnippet: "Inspect, kill, or wait on background shell jobs",
 			promptGuidelines: [
 				"A job's completion reaches you by itself; call `jobs` only when you genuinely need more than the pointer gave you.",
-				"`jobs list` twice in a row returns the same thing for a finished job. Nothing new to learn: end your turn instead.",
+				"`jobs wait` is how you stop: it ends the turn and the next completion brings you back. Do not call anything else after it.",
+				"`jobs list` skips older finished jobs by default; `all: true` shows them. Calling `list` twice teaches nothing new.",
 				"`jobs kill` is for a job that is wrong or no longer wanted. Killing one you are waiting for is not faster than the wake.",
+				"`jobs kill` with `force: true` also kills what the command left behind (`nohup … &` servers).",
 			],
 			parameters: Type.Object({
-				action: Type.Union([Type.Literal("list"), Type.Literal("log"), Type.Literal("kill")], {
-					description: '"list" every job, "log" the tail of one, "kill" a running one.',
-				}),
+				action: Type.Union(
+					[Type.Literal("list"), Type.Literal("log"), Type.Literal("kill"), Type.Literal("wait")],
+					{
+						description:
+							'"list" the jobs, "log" the tail of one, "kill" a running one, "wait" end this turn until a job finishes or the user speaks.',
+					},
+				),
 				id: Type.Optional(Type.String({ description: 'Job id for "log" or "kill", e.g. "job-1".' })),
-				lines: Type.Optional(Type.Number({ description: 'For "log": how many trailing lines. Default 40, max 200.' })),
+				lines: Type.Optional(
+					Type.Number({ description: 'For "log": how many trailing lines. Default 40, max 200.' }),
+				),
+				force: Type.Optional(
+					Type.Boolean({
+						description:
+							'For "kill": also kill the processes the command left behind. Default false (report them instead).',
+					}),
+				),
+				all: Type.Optional(Type.Boolean({ description: 'For "list": show every job, not just the recent ones.' })),
+				state: Type.Optional(
+					Type.Union([Type.Literal("running"), Type.Literal("all")], {
+						description: 'For "list": "running" shows only live jobs.',
+					}),
+				),
 			}),
 			async execute(_toolCallId, params) {
 				// Every branch returns one result shape; a tool's details type must be a single type.
 				if (params.action === "list") {
 					const result: JobsResult = {
-						content: [{ type: "text", text: s.listText() }],
+						content: [
+							{
+								type: "text",
+								text: s.listText({ all: params.all, runningOnly: params.state === "running" }),
+							},
+						],
 						details: { action: "list", id: "" },
+					};
+					return result;
+				}
+
+				if (params.action === "wait") {
+					const running = s.running();
+					// A completion inside the coalesce window is about to arrive on its own. Saying
+					// "nothing will wake you" there would be a lie the model could act on.
+					const pending = s.pendingWakeCount();
+					const result: JobsResult = {
+						content: [{ type: "text", text: waitText(running, pending) }],
+						details: { action: "wait", id: "" },
+						// The one thing `wait` must do is stop the loop. Without this, pi would make another
+						// request with the wait text in context and the model would talk instead of stopping.
+						terminate: true,
 					};
 					return result;
 				}
@@ -298,13 +386,23 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 
 				if (params.action === "kill") {
 					if (record.state !== "running") {
+						// A finished job can still have left something behind, and the model asking is often
+						// exactly that discovery: the port is busy and the record says "exited 0".
+						const outcome = await s.reap(id, params.force === true);
 						const result: JobsResult = {
-							content: [{ type: "text", text: `${id} is already ${record.state}; nothing to kill.` }],
+							content: [
+								{
+									type: "text",
+									text: `${id} is already ${record.state}; nothing to kill.${
+										outcome ? ` ${outcome}` : ""
+									}`,
+								},
+							],
 							details: { action: "kill", id },
 						};
 						return result;
 					}
-					const outcome = await s.kill(id);
+					const outcome = await s.kill(id, "killed", params.force === true);
 					// Say what was actually observed. "unverified" on Windows means nothing visible survived
 					// but taskkill cannot see a child that re-parented past the shell.
 					const result: JobsResult = {
@@ -321,6 +419,9 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 
 				const lines = s.tail(id, Math.min(params.lines ?? 40, 200));
 				const truncated = record.logTruncated ? " [log truncated at the size budget]" : "";
+				const survivors = record.survivors?.length
+					? `\nsurvivors: ${describeSurvivors(record.survivors)}`
+					: "";
 				// Same honesty rule as `jobs list`: a finished job whose end is unknown (an older sidecar
 				// without `endedAt`) says so instead of reporting `after 0s`.
 				const head =
@@ -339,7 +440,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					content: [
 						{
 							type: "text",
-							text: [head, `log: ${shellReadablePath(s.logPath(id))}`, body].join("\n"),
+							text: [head, `log: ${shellReadablePath(s.logPath(id))}${survivors}`, body].join("\n"),
 						},
 					],
 					details: { action: "log", id },
@@ -359,4 +460,36 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		}
 		shutDown = true;
 	});
+}
+
+/**
+ * What `jobs wait` says.
+ *
+ * It has to do two jobs at once. It must be a *complete* answer so the model does not follow it
+ * with another tool call (which would undo the point), and it must not imply it waited for
+ * anything — nothing was awaited. Saying "nothing will wake you except the user" when nothing is
+ * running is not pedantry: otherwise the model believes it is waiting and burns a turn discovering it is not.
+ */
+export function waitText(running: readonly { id: string; command: string }[], pendingWakes = 0): string {
+	if (running.length === 0) {
+		if (pendingWakes > 0) {
+			return [
+				`${pendingWakes === 1 ? "One job has" : `${pendingWakes} jobs have`} already finished and its wake is on its way.`,
+				"Do not sleep or poll. This turn ends here.",
+			].join("\n");
+		}
+		return [
+			"No running jobs; nothing will wake you except the user.",
+			"Do not sleep or poll. Reply, or end the turn.",
+		].join("\n");
+	}
+	const list = running
+		.map((job) => `- ${job.id} (${job.command.replace(/\s+/g, " ").slice(0, 70)})`)
+		.join("\n");
+	return [
+		`Waiting. ${running.length === 1 ? "1 job is" : `${running.length} jobs are`} running:`,
+		list,
+		"Wake on: any job finishing, or the user speaking.",
+		"Nothing more is needed from you: do not call another tool, do not sleep, do not poll. This turn ends here.",
+	].join("\n");
 }

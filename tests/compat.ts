@@ -202,6 +202,26 @@ console.log("\n13. timeout policy absorbed from shell-default-timeout");
 	check("the guideline names the default", /default 1800 seconds/.test(timeoutGuideline(p)), timeoutGuideline(p));
 }
 
+console.log("\n14. `background` extends bash's schema without changing it");
+{
+	// The whole point of reusing pi's tool definition is that it keeps behaving as pi documents it.
+	// Adding a field must not quietly drop `required`, and must not turn the schema into an `allOf`
+	// some providers refuse for constrained sampling.
+	const { createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
+	const { Type } = await import("typebox");
+	const base = createBashToolDefinition(process.cwd());
+	const extended = {
+		...base.parameters,
+		properties: { ...base.parameters.properties, background: Type.Optional(Type.Boolean({ description: "x" })) },
+	};
+	check("command is still required", JSON.stringify((extended as { required?: string[] }).required) === '["command"]');
+	check("timeout keeps pi's own description", /no default timeout/.test(JSON.stringify((extended as { properties: Record<string, unknown> }).properties.timeout)));
+	const { Value } = await import("typebox/value");
+	check("a normal call still validates", Value.Check(extended, { command: "echo hi" }));
+	check("a background call validates", Value.Check(extended, { command: "echo hi", background: true }));
+	check("a call without a command does not", !Value.Check(extended, { background: true }));
+}
+
 rmSync(root, { recursive: true, force: true });
 console.log(failures === 0 ? "\nall compatibility checks pass" : `\n${failures} FAILED`);
 process.exit(failures === 0 ? 0 : 1);
