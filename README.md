@@ -36,26 +36,37 @@ It **replaces pi's `bash` tool definition** but reuses pi's implementation, swap
 | Job exits | One wake, at the next tool step of the current run, or as a new turn if the model settled |
 | Job exceeds the call's `timeout` | Killed, and the wake says it timed out |
 | `sleep 100` while a job is running | Refused, with the reason and the handoff stated |
-| Model asks for job state | `jobs` tool: `list` every job, `log` the tail of one. Read-only |
+| Model asks for job state | `jobs` tool: `list` every job, `log` the tail of one, `kill` a running one |
 | `pi -p` / `--mode json` | **Not registered at all.** No bash override, no tools |
 | Session shutdown | Running jobs are killed; logs are kept |
-| `reload` | Jobs that were running are reported as unsupervised, not silently forgotten |
+| `reload` | Job history is reloaded from the sidecars; a job that was running is re-registered as `aborted` and reported as unsupervised |
+| Log exceeds 4 MB | The file stops at the budget with a truncation marker; the in-memory tail keeps the newest lines |
 
 The wake never bundles the log. It is a pointer: id, state, log path, and the last few lines. A
 model that needs the detail reads the file, or calls `jobs log`.
 
+The log is the **whole** run: output produced during the grace window is buffered into it too, so
+`Full output: <log>` in the pointer is not a promise the file only half keeps.
+
 ### The `jobs` tool
 
-Read-only on purpose: it cannot start, stop or wait for anything, so it never becomes a second way
-to run a command and never competes with `bash`. Two actions:
+It cannot start commands or wait for anything, so it never becomes a second way to run a command
+and never competes with `bash`. Three actions:
 
 ```
 list                              job-1  running 8s   sleep 15; echo job-done
-log id=job-1 lines=40             job-1 exited 0 (0)\nlog: /c/Users/…/job-1.log\n…tail…
+log id=job-1 lines=40             job-1 exited 0 after 15s\nlog: /c/Users/…/job-1.log\n…tail…
+kill id=job-1                     Killed job-1: unverified. …
 ```
 
-The tail is read from disk rather than from memory, so it still answers after a reload — which is
-exactly when a model is most likely to ask.
+The tail is the newest output: the live ring if the process has any, the file otherwise, so it still
+answers after a reload — which is exactly when a model is most likely to ask. `reconcile()`
+registers the sidecars it finds, so a `jobs log` after a reload resolves instead of throwing
+`No job job-1`.
+
+A finished job's `after Ns` is how long it ran, frozen when it ended. It does not grow with the
+time since. A job recorded before that field existed reports `(duration unknown)` rather than
+inventing `after 0s`.
 
 ## Interaction with the local `tool_call` guards
 

@@ -15,7 +15,18 @@
  *    extra wake is a full run paying for the system prompt and the whole transcript.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	closeSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	readdirSync,
+	renameSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -47,6 +58,16 @@ export interface JobRecord {
 	killing?: boolean;
 	/** Line count, for the pointer text. */
 	lines: number;
+	/**
+	 * When the job reached a terminal state.
+	 *
+	 * Absent on records written before this field existed. `listText` uses it to report how long the
+	 * command ran, which is not the same thing as `Date.now() - startedAt` — that number keeps growing
+	 * after the job is over, so a job that finished 30 minutes ago read as "exited 0 after 1800s".
+	 */
+	endedAt?: number;
+	/** Set once the log file hit its byte budget and stopped accepting output. */
+	logTruncated?: boolean;
 }
 
 export interface AdoptInput {
@@ -61,6 +82,15 @@ export interface AdoptInput {
 	 * have applied to the foreground call: a model that said "at most 2 s" meant it.
 	 */
 	timeoutMs?: number;
+	/**
+	 * Output the command produced *before* the handoff, already streamed to the tool result.
+	 *
+	 * The pointer says `Full output: <log>`, so the file it names has to contain the whole run, not
+	 * just the part after the grace window. Measured before this existed: `echo HEAD-1; sleep 5;
+	 * echo TAIL-3` left a log containing `TAIL-3` only, and a test suite that printed its failure
+	 * stack inside the first four seconds left an empty log to diagnose it from.
+	 */
+	initialOutput?: string;
 }
 
 export interface StoreDeps {
@@ -72,14 +102,52 @@ export interface StoreDeps {
 	log?(message: string): void;
 }
 
-/** Bounded so a runaway command cannot fill the disk or the transcript. */
-const MAX_LOG_BYTES = 4 * 1024 * 1024;
+/**
+ * How long a job ran, for `jobs list`.
+ *
+ * Two ways this line used to lie, both measured on this machine:
+ *
+ *   - `Date.now() - startedAt` was used for terminal jobs too, so a job that ended 30 minutes ago
+ *     still read `exited 0 after 1800s` and the number grew with every call.
+ *   - Falling back to `startedAt` when `endedAt` is unknown made that `after 0s`, which is the same
+ *     lie pointing the other way. Sidecars written before `endedAt` existed are exactly this case,
+ *     and there were 37 of them: every past job claimed to have taken no time at all.
+ *
+ * A running job's elapsed time is honest because it is still growing. A finished job whose end is
+ * unknown says so instead of inventing a number.
+ */
+export function describeDuration(job: JobRecord): string {
+	if (job.state === "running") {
+		return `running ${Math.max(0, Math.round((Date.now() - job.startedAt) / 1000))}s`;
+	}
+	const label = job.state === "exited" ? `exited ${job.exitCode}` : job.state;
+	if (job.endedAt === undefined) return `${label} (duration unknown)`;
+	const seconds = Math.max(0, Math.round((job.endedAt - job.startedAt) / 1000));
+	return `${label} after ${seconds}s`;
+}
+
+/**
+ * Bounded so a runaway command cannot fill the disk.
+ *
+ * This used to be a comment on an unused constant: `appendFileSync` was unconditional, and a
+ * crash-looping Python REPL wrote 148 MB of nine repeated traceback lines into one job log before
+ * anyone noticed. The budget is enforced in `appendLog` now — once it is hit the file gets one
+ * truncation marker and stops growing, while the in-memory ring keeps collecting the newest lines
+ * so wakes and `jobs log` still show what just happened.
+ */
+export const MAX_LOG_BYTES = 4 * 1024 * 1024;
 const MAX_LINES = 2_000;
+/** How much of the end of a log `tail` reads. Bounds the read, not just the result. */
+const TAIL_READ_BYTES = 256 * 1024;
 
 export class JobStore {
 	private readonly jobs = new Map<string, JobRecord>();
 	private readonly children = new Map<string, ChildProcess>();
 	private readonly lines = new Map<string, string[]>();
+	/** Bytes written to each log, so the budget is a running total instead of a stat per chunk. */
+	private readonly logBytes = new Map<string, number>();
+	/** The trailing partial line of each log, so the ring holds complete lines only. */
+	private readonly pending = new Map<string, string>();
 	/** Per-job timeout timers, cleared when the job ends. */
 	private readonly timeouts = new Map<string, NodeJS.Timeout>();
 	private readonly deps: StoreDeps;
@@ -122,6 +190,7 @@ export class JobStore {
 		this.jobs.set(id, record);
 		this.children.set(id, input.child);
 		this.lines.set(id, []);
+		this.pending.set(id, "");
 		// Create the log now, empty. The pointer we are about to return names this path, and a model
 		// that reads it immediately must not get ENOENT: measured in RPC mode, the model did exactly
 		// that and saw `cat: ...: No such file or directory` before the command produced any output.
@@ -130,14 +199,19 @@ export class JobStore {
 		} catch {
 			// The log is best effort; a full disk must not break the job.
 		}
+		this.logBytes.set(id, 0);
+		// Seed what the command printed before the handoff. The pointer promises "full output", and a
+		// command that diagnoses itself and *then* hangs puts that diagnosis in exactly this window.
+		if (input.initialOutput) this.appendLog(id, input.initialOutput);
 		this.persist(record);
 
 		const capture = (chunk: Buffer) => {
 			input.onData?.(chunk);
 			this.appendLog(id, chunk.toString("utf8"));
 		};
-		// Re-attach: `operations.ts` detaches its own listeners by replacing them here, so the log
-		// starts at the handoff boundary and the model's pointer text is not duplicated into it.
+		// Re-attach with our own capture. The old listeners are replaced rather than added to so the
+		// handoff pointer text (which goes through `options.onData` directly) is not written into the
+		// log a second time; the command's own earlier output was already seeded above.
 		input.child.stdout?.removeAllListeners("data");
 		input.child.stderr?.removeAllListeners("data");
 		input.child.stdout?.on("data", capture);
@@ -169,17 +243,60 @@ export class JobStore {
 		return record;
 	}
 
-	/** Append to the job's log and remember the last lines for a later pointer. */
+	/**
+	 * The newest output this process has seen, complete lines plus any trailing partial line.
+	 *
+	 * The file is not consulted: after truncation its tail is the oldest surviving output, and an
+	 * output that never emitted a newline lives only in `pending`.
+	 */
+	private snapshot(id: string): string[] {
+		const ring = this.lines.get(id) ?? [];
+		const fragment = this.pending.get(id) ?? "";
+		return fragment.length > 0 ? [...ring, fragment] : [...ring];
+	}
+
+	/** Append to the job's log, and keep the last lines in memory for a later pointer. */
 	private appendLog(id: string, text: string): void {
 		const record = this.jobs.get(id);
 		if (!record) return;
-		try {
-			appendFileSync(this.logPath(id), text);
-		} catch {
-			// The log is best effort; a full disk must not break the job.
+
+		// The file stops at the byte budget; the in-memory ring keeps going. A runaway command must
+		// not fill the disk, but the wake still has to be able to show its newest output.
+		const written = this.logBytes.get(id) ?? 0;
+		if (written < MAX_LOG_BYTES) {
+			const room = MAX_LOG_BYTES - written;
+			const chunk = Buffer.from(text, "utf8");
+			const slice = chunk.length <= room ? chunk : chunk.subarray(0, room);
+			try {
+				appendFileSync(this.logPath(id), slice);
+			} catch {
+				// The log is best effort; a full disk must not break the job.
+			}
+			this.logBytes.set(id, written + slice.length);
 		}
+		// Mark once, whichever way the budget was reached: a chunk that overshot it (cut to fit) and
+		// a chunk that landed exactly on it both end the file without explanation otherwise.
+		if ((this.logBytes.get(id) ?? 0) >= MAX_LOG_BYTES && !record.logTruncated) {
+			try {
+				appendFileSync(
+					this.logPath(id),
+					`\n[log truncated at ${Math.round(MAX_LOG_BYTES / (1024 * 1024))} MB; later output is in the in-memory tail and in the tool transcript only]\n`,
+				);
+			} catch {
+				// The log is best effort.
+			}
+			record.logTruncated = true;
+			this.persist(record);
+		}
+
+		// Split on newlines but keep the trailing fragment: a chunk boundary is not a line boundary,
+		// and a progress log written one character at a time was previously stored as one line per
+		// character.
+		const combined = `${this.pending.get(id) ?? ""}${text}`;
+		const parts = combined.split("\n");
+		this.pending.set(id, parts.pop() ?? "");
 		const kept = this.lines.get(id) ?? [];
-		for (const line of text.split("\n")) if (line) kept.push(line);
+		for (const line of parts) if (line.length > 0) kept.push(line);
 		if (kept.length > MAX_LINES) kept.splice(0, kept.length - MAX_LINES);
 		this.lines.set(id, kept);
 		record.lines = kept.length;
@@ -191,6 +308,7 @@ export class JobStore {
 		if (!record || record.state !== "running") return;
 		record.state = state;
 		record.exitCode = exitCode;
+		record.endedAt = Date.now();
 		this.children.delete(id);
 		const timer = this.timeouts.get(id);
 		if (timer) {
@@ -221,7 +339,8 @@ export class JobStore {
 					? `timed out after ${seconds}s and was killed`
 					: `${record.state} after ${seconds}s`;
 		const killNote = record.killVerdict === "unverified" ? " (kill unverified: Windows cannot see a re-parented child)" : "";
-		const tail = this.lines.get(record.id)?.slice(-12) ?? [];
+		const truncNote = record.logTruncated ? "\n(log truncated at the size budget; newer output is in the tail below and in the tool transcript)" : "";
+		const tail = this.snapshot(record.id).slice(-12);
 		const body = tail.length ? `\nlast output:\n${tail.map((line) => `  ${line}`).join("\n")}` : "";
 		const needsWork = record.state !== "exited" || record.exitCode !== 0;
 		const closing = needsWork
@@ -230,7 +349,7 @@ export class JobStore {
 		return [
 			`[${record.id}] ${state}${killNote}`,
 			`command: ${record.command.replace(/\s+/g, " ").slice(0, 160)}`,
-			`log: ${shellReadablePath(this.logPath(record.id))}${body}`,
+			`log: ${shellReadablePath(this.logPath(record.id))}${truncNote}${body}`,
 			closing,
 		].join("\n");
 	}
@@ -259,18 +378,55 @@ export class JobStore {
 	}
 
 	/**
-	 * The last `count` lines of a job's log, read from disk.
+	 * The last `count` lines of a job's output.
 	 *
-	 * Read from the file rather than the in-memory ring: after a reload the ring is empty but the
-	 * log is still the evidence, and that is exactly when a model is most likely to ask.
+	 * Prefers the in-memory ring, falls back to the file. Both matter:
+	 *
+	 *   - The file is the durable evidence and it is all there is after a reload, which is exactly
+	 *     when a model is most likely to ask.
+	 *   - Once the file hits its byte budget it stops at a truncation marker, so the file's tail is
+	 *     the *oldest* surviving output while the ring still holds the newest. Reading the file in
+	 *     that state answers the wrong question.
+	 *
+	 * The fallback reads backwards from the end in `TAIL_READ_BYTES` windows instead of loading the
+	 * whole file. The previous version read the entire log and split it to return 40 lines, which is
+	 * fine until a crash-looping command leaves a 148 MB file behind — then one `jobs log` call cost
+	 * a full read plus a full split inside the extension host.
 	 */
 	tail(id: string, count = 40): string[] {
 		const record = this.jobs.get(id);
 		if (!record) return [];
+		const wanted = Math.max(1, count);
+		// The live ring wins when it has anything: once the file hits its byte budget it stops at the
+		// truncation marker, so reading the file would answer with the *oldest* surviving output while
+		// the ring holds the newest. In-process the ring and the file agree until that point, so
+		// preferring the ring costs nothing; after a reload the ring is empty and the file answers.
+		const ring = this.lines.get(id) ?? [];
+		if (ring.length > 0 || (this.pending.get(id) ?? "").length > 0) {
+			return this.snapshot(id).slice(-wanted);
+		}
 		try {
-			const text = readFileSync(this.logPath(id), "utf8");
-			const lines = text.split(/\r?\n/).filter((line) => line.length > 0);
-			return lines.slice(-Math.max(1, count));
+			const path = this.logPath(id);
+			const size = statSync(path).size;
+			if (size === 0) return [];
+			const handle = openSync(path, "r");
+			try {
+				let end = size;
+				let text = "";
+				while (end > 0) {
+					const start = Math.max(0, end - TAIL_READ_BYTES);
+					const buffer = Buffer.allocUnsafe(end - start);
+					readSync(handle, buffer, 0, buffer.length, start);
+					text = buffer.toString("utf8") + text;
+					// A newline inside the window means we have at least `wanted` line breaks.
+					if (text.split(/\r?\n/).length - 1 >= wanted + 1 || start === 0) break;
+					end = start;
+				}
+				const lines = text.split(/\r?\n/).map((line) => line.replace(/\r$/, "")).filter((line) => line.length > 0);
+				return lines.slice(-wanted);
+			} finally {
+				closeSync(handle);
+			}
 		} catch {
 			return [];
 		}
@@ -282,14 +438,8 @@ export class JobStore {
 		if (jobs.length === 0) return "No jobs this session.";
 		return jobs
 			.map((job) => {
-				const seconds = Math.round((Date.now() - job.startedAt) / 1000);
-				const state =
-					job.state === "running"
-						? `running ${seconds}s`
-						: job.state === "exited"
-							? `exited ${job.exitCode} after ${seconds}s`
-							: `${job.state} after ${seconds}s`;
-				return `${job.id}  ${state}  ${job.command.replace(/\s+/g, " ").slice(0, 70)}`;
+				const truncated = job.logTruncated ? " [log truncated]" : "";
+				return `${job.id}  ${describeDuration(job)}${truncated}  ${job.command.replace(/\s+/g, " ").slice(0, 70)}`;
 			})
 			.join("\n");
 	}
@@ -326,10 +476,19 @@ export class JobStore {
 	}
 
 	/**
-	 * Read sidecars from a previous session with the same id and forget the ones that are gone.
+	 * Load sidecars from this session so a reload does not lose the job history.
 	 *
-	 * Only reporting is restored: a job adopted this way has no ChildProcess, so it cannot be
-	 * signalled and its exit code is unknown. That is stated in the wake rather than papered over.
+	 * Two things happen here, and the first one was missing: the record is registered in the map,
+	 * and only then is an unsupervised job reported.
+	 *
+	 * Before that, `reconcile()` wrote the wake and dropped the record. A model that responded to
+	 * "check the log before replying" found `jobs list` saying `No jobs this session` and `jobs log`
+	 * throwing `No job job-1`. Every finished job from the previous run was silently forgotten too,
+	 * so the transcript kept pointers that nothing could resolve. Only reporting was ever restored,
+	 * and even that could not be followed up on.
+	 *
+	 * A job that is still `running` in its sidecar has no ChildProcess in this process. It is
+	 * re-registered as `aborted`/`unverified` so it reads honestly, and reported once if it never was.
 	 */
 	reconcile(): void {
 		let entries: string[];
@@ -342,17 +501,25 @@ export class JobStore {
 			if (!entry.endsWith(".json")) continue;
 			try {
 				const record = JSON.parse(readFileSync(join(this.dir(), entry), "utf8")) as JobRecord;
+				if (!record?.id) continue;
 				if (record.state === "running") {
 					// The process outlived a reload but this session has no handle for it. Report it
 					// as unverified rather than pretend to know whether it finished.
 					record.state = "aborted";
 					record.killVerdict = "unverified";
+					record.endedAt ??= Date.now();
 					if (!record.delivered) {
 						record.delivered = true;
 						this.persist(record);
-						this.deps.wake(record, `[${record.id}] was running when the session reloaded; it is no longer supervised.\nlog: ${this.logPath(record.id)}\nCheck the log before replying.`);
+						this.deps.wake(
+							record,
+							`[${record.id}] was running when the session reloaded; it is no longer supervised.\n` +
+								`log: ${shellReadablePath(this.logPath(record.id))}\nCheck the log with \`jobs log ${record.id}\` before replying.`,
+						);
 					}
 				}
+				// Registered either way: this is what makes the pointer in the wake resolvable.
+				this.jobs.set(record.id, record);
 				const id = Number(record.id.replace(/^job-/, ""));
 				if (Number.isInteger(id) && id >= this.nextId) this.nextId = id + 1;
 			} catch {

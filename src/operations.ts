@@ -33,6 +33,15 @@ export const DEFAULT_GRACE_MS = 5_000;
  */
 export const DEFAULT_POWERSHELL_GRACE_MS = 10_000;
 
+/**
+ * How much grace-window output is kept for seeding the job log.
+ *
+ * Mirrors `MAX_LOG_BYTES` in `jobstore.ts` but is declared here so this module does not import a
+ * value from the module that imports it. The log's own budget is the authority; this only keeps a
+ * flooding command from turning "stream to the tool result" into "hold it all in memory too".
+ */
+const EARLY_OUTPUT_CAP_BYTES = 4 * 1024 * 1024;
+
 export interface ExecOptions {
 	/** Receives stdout and stderr chunks, already merged, exactly as pi's bash tool expects. */
 	onData: (data: Buffer) => void;
@@ -145,8 +154,26 @@ export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner
 
 			// Output is streamed straight through while we are still in the grace window, so a
 			// command that finishes quickly behaves exactly like pi's own bash tool.
-			child.stdout?.on("data", options.onData);
-			child.stderr?.on("data", options.onData);
+			//
+			// It is also buffered, because the handoff pointer promises `Full output: <log>` and the
+			// log used to start at the handoff boundary. Measured before this buffer existed:
+			// `echo HEAD-1; sleep 5; echo TAIL-3` produced a log containing `TAIL-3` only, so a
+			// suite that printed its failure and then hung left nothing to diagnose it from.
+			//
+			// Bounded by the log budget: a command that floods output for the whole grace window must
+			// not turn "stream it to the tool result" into "also hold all of it in this process". What
+			// is dropped is dropped from the log too, which the log's own truncation marker covers.
+			const early: Buffer[] = [];
+			let earlyBytes = 0;
+			const emit = (data: Buffer) => {
+				if (earlyBytes < EARLY_OUTPUT_CAP_BYTES) {
+					early.push(data);
+					earlyBytes += data.length;
+				}
+				options.onData(data);
+			};
+			child.stdout?.on("data", emit);
+			child.stderr?.on("data", emit);
 
 			const outcome = await Promise.race<Outcome>([
 				exitOf(child),
@@ -181,6 +208,9 @@ export function createJobkeeperOperations(deps: OperationsDeps, spawner: Spawner
 				child,
 				startedAt: now() - graceMs,
 				onData: options.onData,
+				// Everything already emitted goes into the log too, so the file the pointer names
+				// really is the full output and not just the post-handoff remainder.
+				initialOutput: Buffer.concat(early).toString("utf8"),
 				...(options.timeout && options.timeout > 0 ? { timeoutMs: options.timeout * 1000 } : {}),
 			});
 			// The pointer reaches the model as this tool call's output.

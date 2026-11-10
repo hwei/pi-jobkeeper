@@ -13,7 +13,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { JobStore, type JobRecord } from "./jobstore.ts";
+import { JobStore, describeDuration, type JobRecord } from "./jobstore.ts";
 import {
 	bashSpawner,
 	createJobkeeperOperations,
@@ -268,7 +268,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			promptSnippet: "Inspect or kill background shell jobs",
 			promptGuidelines: [
 				"A job's completion reaches you by itself; call `jobs` only when you genuinely need more than the pointer gave you.",
-				"`jobs list` twice in a row returns the same thing. Nothing new to learn: end your turn instead.",
+				"`jobs list` twice in a row returns the same thing for a finished job. Nothing new to learn: end your turn instead.",
 				"`jobs kill` is for a job that is wrong or no longer wanted. Killing one you are waiting for is not faster than the wake.",
 			],
 			parameters: Type.Object({
@@ -276,7 +276,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					description: '"list" every job, "log" the tail of one, "kill" a running one.',
 				}),
 				id: Type.Optional(Type.String({ description: 'Job id for "log" or "kill", e.g. "job-1".' })),
-				lines: Type.Optional(Type.Number({ description: 'For "log": how many trailing lines. Default 40.' })),
+				lines: Type.Optional(Type.Number({ description: 'For "log": how many trailing lines. Default 40, max 200.' })),
 			}),
 			async execute(_toolCallId, params) {
 				// Every branch returns one result shape; a tool's details type must be a single type.
@@ -320,11 +320,13 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 				}
 
 				const lines = s.tail(id, Math.min(params.lines ?? 40, 200));
-				const seconds = Math.round((Date.now() - record.startedAt) / 1000);
+				const truncated = record.logTruncated ? " [log truncated at the size budget]" : "";
+				// Same honesty rule as `jobs list`: a finished job whose end is unknown (an older sidecar
+				// without `endedAt`) says so instead of reporting `after 0s`.
 				const head =
 					record.state === "running"
-						? `${record.id} still running ${seconds}s: ${lines.length} line(s) so far`
-						: `${record.id} ${record.state}${record.exitCode === null ? "" : ` (${record.exitCode})`}`;
+						? `${record.id} ${describeDuration(record)}${truncated}: ${lines.length} line(s) so far`
+						: `${record.id} ${describeDuration(record)}${truncated}`;
 				// "(no output)" on a running job reads as "this command produced nothing". Say which of
 				// the two it is: nothing yet, or nothing at all.
 				const body =

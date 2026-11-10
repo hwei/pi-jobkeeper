@@ -11,9 +11,9 @@
 
 import { detectPureWait, pureWaitRefusal, MIN_INTERCEPTED_SLEEP_SECONDS } from "../src/waitguard.ts";
 import { createJobkeeperOperations, handoffText, shellReadablePath } from "../src/operations.ts";
-import { JobStore } from "../src/jobstore.ts";
+import { JobStore, MAX_LOG_BYTES } from "../src/jobstore.ts";
 import { pidAlive } from "../src/kill.ts";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -224,6 +224,174 @@ console.log("\n5. jobs inspection");
 			check("a killed job reports 'killed', not 'exited'", after?.state === "killed", `state=${after?.state} exit=${after?.exitCode}`);
 		}
 	}
+	rmSync(root, { recursive: true, force: true });
+}
+
+console.log("\n4c. the log the pointer names really is the full output");
+{
+	// Measured regression: `adopt()` re-attached the stream at the handoff boundary, so everything
+	// printed during the grace window ended up in the tool result and nowhere else. A suite that
+	// diagnosed a failure and then hung left an empty log behind a pointer saying "Full output".
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const store = new JobStore({ sessionId: () => "test4c", wake: () => {}, log: () => {} }, root);
+	const ops = createJobkeeperOperations({ store, graceMs: 600 } as never);
+	await ops.exec("echo EARLY-MARKER; sleep 3; echo LATE-MARKER", process.cwd(), { onData: () => {} });
+	for (let i = 0; i < 60 && store.get("job-1")?.state === "running"; i++) {
+		await new Promise((r) => setTimeout(r, 100));
+	}
+	const log = store.tail("job-1", 50).join("\n");
+	check("pre-handoff output is in the log", log.includes("EARLY-MARKER"), JSON.stringify(log));
+	check("post-handoff output is in the log", log.includes("LATE-MARKER"), JSON.stringify(log));
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4d. reload keeps the history
+
+console.log("\n4d. reconcile registers what it reports");
+{
+	// Measured regression: `reconcile()` wrote the wake but never called `jobs.set`, so the model was
+	// told to check a log it then could not reach — `jobs list` said "No jobs" and `jobs log` threw.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const session = "reload";
+	mkdirSync(join(root, session), { recursive: true });
+	writeFileSync(
+		join(root, session, "job-1.json"),
+		JSON.stringify({
+			id: "job-1",
+			command: "python -m unittest",
+			cwd: process.cwd(),
+			startedAt: Date.now() - 60_000,
+			state: "running",
+			exitCode: null,
+			delivered: false,
+			lines: 1,
+		}),
+	);
+	writeFileSync(join(root, session, "job-1.log"), "diagnosis before the hang\n");
+	writeFileSync(
+		join(root, session, "job-2.json"),
+		JSON.stringify({
+			id: "job-2",
+			command: "echo done",
+			cwd: process.cwd(),
+			startedAt: Date.now() - 120_000,
+			state: "exited",
+			exitCode: 0,
+			delivered: true,
+			lines: 1,
+		}),
+	);
+	writeFileSync(join(root, session, "job-2.log"), "done\n");
+
+	const woke: string[] = [];
+	const store = new JobStore({ sessionId: () => session, wake: (_r, t) => woke.push(t), log: () => {} }, root);
+	store.reconcile();
+
+	check("the unsupervised wake still fires once", woke.length === 1, `got ${woke.length}`);
+	check("the wake names `jobs log`", /jobs log job-1/.test(woke[0] ?? ""), woke[0]);
+	check("an adopted job is listable", /job-1/.test(store.listText()), store.listText());
+	check("a finished job from the previous run is listable", /job-2/.test(store.listText()), store.listText());
+	check("`jobs log` can resolve the adopted job", store.tail("job-1").join("").includes("diagnosis"));
+	check("an adopted running job reads as aborted", store.get("job-1")?.state === "aborted", String(store.get("job-1")?.state));
+	check("no child handle is invented", store.running().length === 0);
+	// The id counter has to move past adopted ids or the next job would reuse a name.
+	const next = (store as unknown as { nextId: number }).nextId;
+	check("the next job id does not collide", next === 3, `nextId=${next}`);
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4e. list duration is final
+
+console.log("\n4e. a finished job's duration stops growing");
+{
+	// Measured regression: `listText` computed `Date.now() - startedAt` for terminal jobs too, so a
+	// job that ended 30 minutes ago still read `exited 0 after 1800s` and the number grew per call.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const session = "duration";
+	mkdirSync(join(root, session), { recursive: true });
+	writeFileSync(
+		join(root, session, "job-1.json"),
+		JSON.stringify({
+			id: "job-1",
+			command: "echo quick",
+			cwd: process.cwd(),
+			startedAt: Date.now() - 1_800_000,
+			endedAt: Date.now() - 1_799_000,
+			state: "exited",
+			exitCode: 0,
+			delivered: true,
+			lines: 1,
+		}),
+	);
+	writeFileSync(join(root, session, "job-1.log"), "quick\n");
+	const store = new JobStore({ sessionId: () => session, wake: () => {}, log: () => {} }, root);
+	store.reconcile();
+	const first = store.listText();
+	check("a finished job reports its own duration, not the time since it started", /after 1s/.test(first), first);
+	await new Promise((r) => setTimeout(r, 1100));
+	check("the number does not grow on a second call", store.listText() === first, `${first}\n---\n${store.listText()}`);
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4e-2. no invented duration
+
+console.log("\n4e-2. a job whose end is unknown says so");
+{
+	// Measured on this machine's own history: 37 sidecars predate `endedAt`, and the first version of
+	// the duration fix fell back to `startedAt`, so the whole backlog read `exited 0 after 0s`.
+	// Reporting a confident zero is the same class of error as the number that kept climbing.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const session = "legacy";
+	mkdirSync(join(root, session), { recursive: true });
+	const legacy = (id: string, state: string, exitCode: number | null) =>
+		JSON.stringify({
+			id,
+			command: "echo hi",
+			cwd: process.cwd(),
+			startedAt: Date.now() - 600_000,
+			state,
+			exitCode,
+			delivered: true,
+			lines: 1,
+		});
+	writeFileSync(join(root, session, "job-1.json"), legacy("job-1", "exited", 0));
+	writeFileSync(join(root, session, "job-2.json"), legacy("job-2", "killed", null));
+	writeFileSync(join(root, session, "job-1.log"), "hi\n");
+	writeFileSync(join(root, session, "job-2.log"), "");
+	const store = new JobStore({ sessionId: () => session, wake: () => {}, log: () => {} }, root);
+	store.reconcile();
+	const list = store.listText();
+	check("a legacy finished job does not claim `after 0s`", !/after 0s/.test(list), list);
+	check("it says the duration is unknown", (list.match(/duration unknown/g) ?? []).length === 2, list);
+	check("the exit code still shows", /exited 0/.test(list), list);
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4f. the log has a byte budget
+
+console.log("\n4f. a runaway command cannot fill the disk");
+{
+	// Measured: a crash-looping Python REPL put 148 MB of nine repeated traceback lines into one
+	// job log, because `MAX_LOG_BYTES` was a comment on an unused constant.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const store = new JobStore({ sessionId: () => "budget", wake: () => {}, log: () => {} }, root);
+	const ops = createJobkeeperOperations({ store, graceMs: 200 } as never);
+	await ops.exec("sleep 2", process.cwd(), { onData: () => {} });
+	const path = store.logPath("job-1");
+	// Drive the private writer directly: spawning a real 5 MB flood is slow and flaky.
+	const append = (store as unknown as { appendLog: (id: string, text: string) => void }).appendLog.bind(store);
+	const line = `${"x".repeat(1023)}\n`;
+	for (let i = 0; i < 5_000; i++) append("job-1", line);
+	const bytes = statSync(path).size;
+	check("the log stays at or under the budget", bytes <= MAX_LOG_BYTES + 512, `size=${bytes}`);
+	check("the truncation is stated in the file", readFileSync(path, "utf8").includes("log truncated"), "no marker");
+	check("the record carries the truncation", store.get("job-1")?.logTruncated === true);
+	// The point of the ring surviving truncation: output produced *after* the file stopped growing is
+	// still reachable. A check that only asserts "some x lines" would pass on the stale file tail too.
+	append("job-1", "NEWEST-AFTER-TRUNCATION\n");
+	check("the in-memory tail shows output newer than the frozen file", store.tail("job-1", 1).join("") === "NEWEST-AFTER-TRUNCATION", JSON.stringify(store.tail("job-1", 3)));
+	check("the file never received that output", !readFileSync(path, "utf8").includes("NEWEST-AFTER-TRUNCATION"));
+	await store.kill("job-1");
 	rmSync(root, { recursive: true, force: true });
 }
 
