@@ -13,6 +13,10 @@ It **replaces pi's `bash` tool definition** but reuses pi's implementation, swap
 `operations.exec`. That means truncation, `full_output_path`, rendering, `shellPath` and
 `shellCommandPrefix` all keep behaving exactly as pi documents them.
 
+> **Before changing behaviour here, read [`docs/evaluating.md`](docs/evaluating.md).** It defines the
+> baseline, the metrics, and how to measure a session's transcript — `python tools/measure.py`. The
+> claims in this README are measured, not asserted, and that document is how to check them.
+
 ```
                         pi's bash tool
                               │
@@ -241,6 +245,29 @@ echo F:\temp  ->  "F:temp"        <- the documented trap, still real
 ```
 
 That line is why the pointer prints `/c/Users/…` rather than `C:\Users\…`.
+
+## Measuring whether it works
+
+Tests prove the parts; they do not prove the model changed its habits. That is measured from a real
+session's transcript:
+
+```sh
+python tools/measure.py                 # newest session in this project
+python tools/measure.py --all           # every session here, as a trend
+python tools/measure.py --json          # machine-readable
+python tools/measure.py --calibrate <baseline.jsonl>   # exit 1 if the tool drifted
+```
+
+It prints sleep counts, polling loops, `jobs` action usage, wake/job ratio, timeouts and job
+durations, then compares them against the 2026-11-10 baseline with `DOWN`/`UP`/`same` per row.
+
+**Calibrate first.** Running it against the baseline session must print `calibrated` and exit 0; that
+is the tool's own regression test, and a `DRIFT` result makes every later comparison meaningless.
+
+**See [`docs/evaluating.md`](docs/evaluating.md) for what each column means, what "better" looks
+like, and the warning signs.** It also records two places where the hand-written numbers in
+`docs/improv-2026-11-10.md` disagree with the script (tool-call counts, loop counts) and why the
+script's are the ones to use.
 
 ## Windows: survivors after a kill
 
