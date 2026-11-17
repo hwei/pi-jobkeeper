@@ -135,6 +135,11 @@ def read_transcript(path):
     wakes = 0
     tool_errors = 0
     tool_results = 0
+    # Ordered stream, so "wait said nothing is coming, then a wake arrived" can be detected. A
+    # per-column count cannot see order, and order is the whole bug: the wait result and the wake are
+    # milliseconds apart.
+    events = []
+    call_action = {}
 
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -151,6 +156,7 @@ def read_transcript(path):
                 # A wake is a custom_message with customType "jobkeeper".
                 if entry.get("customType") == "jobkeeper":
                     wakes += 1
+                    events.append(("wake", None))
                 continue
             if kind != "message":
                 continue
@@ -164,16 +170,25 @@ def read_transcript(path):
                     name = block.get("name") or "?"
                     tool_calls[name] += 1
                     args = block.get("arguments") or {}
+                    if name == "jobs":
+                        call_action[block.get("id")] = args.get("action") or "?"
                     if name == "bash":
                         bash_commands.append(args.get("command") or "")
                     elif name == "powershell":
                         powershell_commands.append(args.get("command") or "")
                     elif name == "jobs":
                         jobs_actions[args.get("action") or "?"] += 1
+                events.append(("assistant", None))
             elif role == "toolResult":
                 tool_results += 1
                 if message.get("isError"):
                     tool_errors += 1
+                if message.get("toolName") != "jobs":
+                    continue
+                text = "".join(
+                    block.get("text", "") for block in message.get("content") or [] if block.get("type") == "text"
+                )
+                events.append(("jobsResult", (call_action.get(message.get("toolCallId")), text)))
 
     return {
         "tool_calls": tool_calls,
@@ -183,7 +198,38 @@ def read_transcript(path):
         "wakes": wakes,
         "tool_results": tool_results,
         "tool_errors": tool_errors,
+        "events": events,
     }
+
+
+def misleading_waits(events):
+    """Count `jobs wait` calls that denied a wake which then arrived at the same tool step.
+
+    Session 01a1e84b, 07:04:44: the wait result said "No running jobs; nothing will wake you except
+    the user" and the jobkeeper steer landed 3 ms later, in the same batch of tool results. The
+    cause was a completion already handed to pi but not yet drained into the transcript, which the
+    store counted as neither running nor pending.
+
+    A wake arriving *after* the model's next assistant message is not the same thing: by then the
+    model has already acted on the wait text. Only a wake before the next assistant message counts.
+    """
+    denied = 0
+    for index, (kind, payload) in enumerate(events):
+        if kind != "jobsResult":
+            continue
+        action, text = payload
+        if action != "wait":
+            continue
+        if not text.startswith(("No running jobs", "0 jobs")):
+            continue
+        for later_kind, _ in events[index + 1 :]:
+            if later_kind == "wake":
+                denied += 1
+                break
+            if later_kind == "assistant":
+                break
+    return denied
+
 
 
 def read_jobs(path):
@@ -265,6 +311,7 @@ def summarize(transcript_path, label):
         "jobs": len(records),
         "jobs_states": dict(states),
         "timeouts": states.get("timeout", 0),
+        "misleading_waits": misleading_waits(transcript["events"]),
         "survivor_jobs": sum(1 for record in records if record.get("survivors")),
         "duration_p50": percentile(durations, 50),
         "duration_p90": percentile(durations, 90),
@@ -284,7 +331,7 @@ def fmt(value, suffix=""):
 
 def print_table(rows):
     header = (
-        f"{'session':<20} {'jobs':>5} {'jCalls':>6} {'wait':>4} {'wake':>5} "
+        f"{'session':<20} {'jobs':>5} {'jCalls':>6} {'wait':>4} {'badWait':>7} {'wake':>5} "
         f"{'slpCmd':>7} {'slpN':>5} {'loop':>5} {'slpTail':>7} {'t/o':>4} {'p50s':>6} {'p90s':>6}"
     )
     print(header)
@@ -293,6 +340,7 @@ def print_table(rows):
         waits = row["jobs_actions"].get("wait", 0)
         print(
             f"{row['label']:<20} {fmt(row['jobs']):>5} {fmt(row['jobs_calls']):>6} {fmt(waits):>4} "
+            f"{fmt(row['misleading_waits']):>7} "
             f"{fmt(row['wakes']):>5} {fmt(row['job_sleep_commands']):>7} "
             f"{fmt(row['job_sleep_occurrences']):>5} {fmt(row['job_loops']):>5} "
             f"{fmt(row['job_sleep_then_read']):>7} {fmt(row['timeouts']):>4} "
@@ -301,6 +349,7 @@ def print_table(rows):
     print()
     print("  jobs    = background jobs recorded (sidecars)")
     print("  jCalls  = `jobs` tool calls      wait = of those, action=wait")
+    print("  badWait = waits that said nothing would wake the model, followed by a wake at the same step")
     print("  wake    = jobkeeper steers delivered")
     print("  slpCmd  = job commands containing a sleep   slpN = sleep occurrences in them")
     print("  loop    = of those, for/while polling loops   slpTail = `sleep N; tail ...`")
@@ -317,6 +366,10 @@ def print_detail(row):
     print(f"    jobs actions: {row['jobs_actions'] or 'none'}")
     print(f"    job states: {row['jobs_states'] or 'none'}")
     print(f"    wakes: {row['wakes']}   wake/job: {fmt(row['wake_per_job'])}")
+    print(
+        f"    waits that denied a coming wake: {row['misleading_waits']}"
+        f" / {row['jobs_actions'].get('wait', 0)} wait(s)"
+    )
     print(f"    sleep in jobs: {row['job_sleep_commands']}/{row['jobs']} commands, "
           f"{row['job_sleep_occurrences']} occurrences, {fmt(row['job_sleep_seconds'], 's')} total")
     print(f"    sleep in all bash calls: {row['call_sleep_commands']}/{row['bash_calls']}, "
