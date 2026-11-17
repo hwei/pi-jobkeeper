@@ -13,7 +13,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { JobStore, describeDuration, describeSurvivors, type JobRecord } from "./jobstore.ts";
+import { JobStore, describeDuration, describeSurvivors, RETENTION_DAYS, type JobRecord } from "./jobstore.ts";
 import {
 	bashSpawner,
 	createJobkeeperOperations,
@@ -105,8 +105,8 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	 * Takes a batch because the store coalesces completions that land together; `details` names every
 	 * job in it, so a reload can still resolve each pointer.
 	 */
-	const deliver = (records: readonly JobRecord[], text: string) => {
-		if (shutDown || !ctxRef) return;
+	const deliver = (records: readonly JobRecord[], text: string): boolean => {
+		if (shutDown || !ctxRef) return false;
 		pi.sendMessage(
 			{
 				customType: "jobkeeper",
@@ -119,7 +119,23 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			},
 			{ triggerTurn: true, deliverAs: "steer" },
 		);
+		return true;
 	};
+
+	/**
+	 * Tell the store a queued wake has landed in the transcript.
+	 *
+	 * `sendMessage` returns as soon as pi queues the steer; the message itself is drained after the
+	 * current assistant turn finishes its tool calls. The store cannot see that boundary, so it keeps
+	 * counting the handoff until this fires. `message_start` fires for every message the agent emits,
+	 * including the custom one this extension sends, and is registered once at load because a
+	 * counter that is never cleared lies in the other direction: claiming a wake is coming when it
+	 * arrived minutes ago.
+	 */
+	const onMessageStart = (event: { message: { role?: string; customType?: string } }) => {
+		if (event.message?.role === "custom" && event.message.customType === "jobkeeper") store?.markWakeLanded();
+	};
+	pi.on("message_start", onMessageStart);
 
 	/**
 	 * Enforce the default and cap on every shell call, in **every** mode.
@@ -151,6 +167,15 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 
 		const s = ensureStore(ctx);
 		s.reconcile();
+		// Measured on this machine: 150 MB of logs over 52 sessions, never pruned. Runs after
+		// `reconcile()` so the current session is already registered and cannot be a victim.
+		const pruned = s.pruneOldSessions();
+		if (pruned.sessions > 0) {
+			log(
+				`pruned ${pruned.sessions} session director${pruned.sessions === 1 ? "y" : "ies"} ` +
+					`(${(pruned.bytes / (1024 * 1024)).toFixed(1)} MB) older than ${RETENTION_DAYS} days`,
+			);
+		}
 		registerBash(s);
 		registerPowerShell(s);
 		registerJobsTool(s);
@@ -363,8 +388,10 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 
 				if (params.action === "wait") {
 					const running = s.running();
-					// A completion inside the coalesce window is about to arrive on its own. Saying
-					// "nothing will wake you" there would be a lie the model could act on.
+					// A completion inside the coalesce window, or one already handed to pi and still waiting
+					// to be drained into this turn, is about to arrive on its own. Saying "nothing will wake
+					// you" there would be a lie the model could act on — measured, 30 of 73 waits in
+					// session 01a1e84b were followed by a wake within 3 ms.
 					const pending = s.pendingWakeCount();
 					const result: JobsResult = {
 						content: [{ type: "text", text: waitText(running, pending) }],

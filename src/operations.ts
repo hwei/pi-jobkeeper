@@ -21,6 +21,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { getPowerShellConfig, getShellConfig } from "@earendil-works/pi-coding-agent";
 import type { JobStore } from "./jobstore.ts";
 import { killTree } from "./kill.ts";
+import { detachesShape } from "./survivors.ts";
 
 /** How long a bash command may hold the turn before it becomes a job. */
 export const DEFAULT_GRACE_MS = 5_000;
@@ -335,11 +336,20 @@ export function handoffText(id: string, command: string, logPath: string, timeou
 		timeoutSeconds && timeoutSeconds > 0
 			? ` (killed by the call timeout at ${timeoutSeconds}s if still running)`
 			: "";
+	// The one moment the model is thinking about this job's lifetime is the moment it gets the pointer
+	// back. Measured across every transcript on this machine: 1 of 69,124 shell calls passed
+	// `background: true`, while 13 of 46 timed-out jobs had detached a process with `nohup … &` and
+	// then been killed by a 120 s default. The guideline exists in the prompt, but by the time the
+	// model is reading this pointer the relevant context is `this command is still running`.
+	const backgroundHint = detachesShape(command)
+		? `This command detached a process. If it is meant to stay up, pass \`background: true\` next time — no default timeout is applied to it.`
+		: undefined;
 	return [
 		``,
 		`Running in background as ${id} (${shown}).`,
 		`It reaches you when it ends: a steer at your next tool step, or a new turn once you have ended yours.`,
 		`Full output: ${shellReadablePath(logPath)}${deadline}`,
+		...(backgroundHint ? [backgroundHint] : []),
 		// Points at the action instead of re-stating the prohibition. `do not re-run it` stays: that is
 		// about side effects, not about waiting, and `jobs wait` cannot prevent it.
 		`To wait: \`jobs\` with \`action: "wait"\`. Do not poll it, and do not re-run it.`,

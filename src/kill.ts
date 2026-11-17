@@ -16,7 +16,7 @@
  * "unverified" rather than implying a clean kill.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 
 export type KillVerdict = "confirmed" | "unconfirmed" | "unverified";
@@ -104,17 +104,41 @@ function posixGroupKill(pid: number, signal: NodeJS.Signals): string {
  * `/F` is required — without it taskkill asks the process to close, which a console app with no
  * message pump never does (measured: `/T` alone exited 128). `/T` is required — without it only
  * one pid dies.
+ *
+ * Asynchronous on purpose. `spawnSync` measures 1.1 s per call on this machine, and a job timeout
+ * fires for every concurrent job at once: in session 01a1e3ad, 11 jobs were running when their
+ * 120 s timers fired, and the reported "timed out after 171s" was 50.7 s of taskkill calls queued
+ * behind each other on the event loop — the timeout was never that long. Awaiting `close` lets the
+ * kills overlap, and the event loop keeps serving wakes, tool calls and the summary while they run.
  */
 async function taskkill(pid: number): Promise<string> {
 	// `taskkill` writes in the console's OEM code page, which is GBK on a zh-CN Windows. Decoding it
 	// as utf8 produced mojibake in the text shown to the model (`�ɹ�: ����ֹ PID ...`), so the output
 	// is captured as bytes and only its *shape* is used. A localised success message is not worth
-	// carrying into the transcript.
-	const result = spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], {
-		// `buffer` keeps it bytes so no decoder can mangle it; we only read the exit status.
-		encoding: "buffer",
-		timeout: 10_000,
-		windowsHide: true,
+	// carrying into the transcript. Stdio is captured and thrown away for the same reason.
+	const result = await new Promise<{ status: number | null; error?: Error }>((resolve) => {
+		const child = spawn("taskkill", ["/F", "/T", "/PID", String(pid)], {
+			stdio: ["ignore", "ignore", "ignore"],
+			windowsHide: true,
+		});
+		const timer = setTimeout(() => {
+			// Same 10 s ceiling `spawnSync` had: a hung taskkill must not hold the kill forever.
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Already gone.
+			}
+			resolve({ status: null, error: new Error(`taskkill for pid ${pid} did not finish within 10s`) });
+		}, 10_000);
+		timer.unref?.();
+		child.once("error", (error) => {
+			clearTimeout(timer);
+			resolve({ status: null, error });
+		});
+		child.once("close", (status) => {
+			clearTimeout(timer);
+			resolve({ status });
+		});
 	});
 	if (result.error) return `taskkill could not run: ${result.error.message}`;
 	if (result.status === 0) return `taskkill stopped the tree under pid ${pid}`;

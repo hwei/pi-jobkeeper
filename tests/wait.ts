@@ -251,4 +251,93 @@ console.log("\n13. a finished job whose wake never left is reported on the next 
 	rmSync(root, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------- 14. a wait that lies
+
+console.log("\n14. `wait` does not deny a wake that is already on its way");
+{
+	// Measured on session 01a1e84b: job-2 ended at 07:04:42.353, the model asked `jobs wait` at
+	// 07:04:44.345, the answer was "No running jobs; nothing will wake you except the user", and the
+	// wake landed at 07:04:44.351 — 3 ms later. 30 of 73 waits in that session, 59 of 223 across the
+	// post-`jobs wait` sessions. `flushWakes()` had handed the message to pi, but a steer is drained
+	// only after the assistant turn's tool calls, so `running()` and `pendingWakes` were both empty.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const woke: string[] = [];
+	const store = new JobStore(
+		{ sessionId: () => "inflight", wake: (_r, t) => woke.push(t), log: () => {} },
+		root,
+		{ coalesceMs: 50 },
+	);
+	const ops = createJobkeeperOperations({ store, graceMs: 100 } as never);
+	await ops.exec("sleep 0.4", process.cwd(), { onData: () => {} });
+	for (let i = 0; i < 80 && store.running().length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+	for (let i = 0; i < 40 && woke.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+
+	check("the completion was delivered to pi", woke.length === 1, `got ${woke.length}`);
+	check("nothing is running any more", store.running().length === 0);
+	// The exact window: wake handed off, message not yet drained into the transcript.
+	const inWindow = store.pendingWakeCount();
+	check("a handed-off wake still counts as pending", inWindow === 1, `got ${inWindow}`);
+	const text = waitText(store.running(), inWindow);
+	check("wait does not say nothing will wake you", !/No running jobs/.test(text), text);
+	check("wait says the wake is on its way", /wake is on its way/.test(text), text);
+
+	// Once the message lands, the store must stop claiming one is coming — a counter that only ever
+	// goes up would lie in the other direction on the next wait.
+	store.markWakeLanded();
+	check("once the message lands it is no longer pending", store.pendingWakeCount() === 0, `got ${store.pendingWakeCount()}`);
+	const after = waitText(store.running(), store.pendingWakeCount());
+	check("and then the honest answer comes back", /No running jobs/.test(after), after);
+	check("the counter cannot go negative", (store.markWakeLanded(), store.pendingWakeCount() === 0));
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 15. the counter tracks messages
+
+console.log("\n15. the in-flight count is one per message, not one per job");
+{
+	// `message_start` fires once per message, and a coalesced batch is one message. Counting per job
+	// would leave the counter permanently above zero — the opposite lie, claiming a wake is coming
+	// that already arrived — so the two numbers have to agree in both directions.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const woke: string[] = [];
+	const store = new JobStore(
+		{ sessionId: () => "batchinflight", wake: (_r, t) => woke.push(t) > 0, log: () => {} },
+		root,
+		{ coalesceMs: 300 },
+	);
+	const ops = createJobkeeperOperations({ store, graceMs: 100 } as never);
+	await Promise.all([
+		ops.exec("sleep 0.4", process.cwd(), { onData: () => {} }),
+		ops.exec("sleep 0.4", process.cwd(), { onData: () => {} }),
+		ops.exec("sleep 0.4", process.cwd(), { onData: () => {} }),
+	]);
+	for (let i = 0; i < 80 && store.running().length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+	for (let i = 0; i < 40 && woke.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+	check("three jobs coalesced into one message", woke.length === 1, `got ${woke.length}`);
+	check("one in-flight count for the batch", store.pendingWakeCount() === 1, `got ${store.pendingWakeCount()}`);
+	store.markWakeLanded();
+	check("and one drain clears it", store.pendingWakeCount() === 0, `got ${store.pendingWakeCount()}`);
+	rmSync(root, { recursive: true, force: true });
+}
+
+console.log("\n16. a wake that was never delivered does not count as in flight");
+{
+	// The delivery channel says "no" when the session is shut down or has no context. Counting it
+	// anyway would make every later wait answer "a wake is on its way" about a message that will
+	// never exist — the same class of lie, pointing the other way.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const store = new JobStore(
+		{ sessionId: () => "undelivered", wake: () => false, log: () => {} },
+		root,
+		{ coalesceMs: 50 },
+	);
+	const ops = createJobkeeperOperations({ store, graceMs: 100 } as never);
+	await ops.exec("sleep 0.4", process.cwd(), { onData: () => {} });
+	for (let i = 0; i < 80 && store.running().length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+	await new Promise((r) => setTimeout(r, 400));
+	check("nothing is running", store.running().length === 0);
+	check("a refused delivery leaves nothing in flight", store.pendingWakeCount() === 0, `got ${store.pendingWakeCount()}`);
+	rmSync(root, { recursive: true, force: true });
+}
+
 done("wait");

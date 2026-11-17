@@ -13,7 +13,7 @@
 import { detectPureWait, pureWaitRefusal } from "../src/waitguard.ts";
 import { createJobkeeperOperations, handoffText, shellReadablePath } from "../src/operations.ts";
 import { JobStore, MAX_LOG_BYTES, WAKE_COALESCE_MS } from "../src/jobstore.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, done } from "./harness.ts";
@@ -140,6 +140,16 @@ console.log("\n3b. the log path in the pointer must be runnable as printed");
 	}
 	const text = handoffText("job-1", "sleep 30", win);
 	check("pointer prints the runnable form", text.includes(shown) && !text.includes(`C:${BS}`));
+
+	// Measured across every transcript on this machine: 1 of 69,124 shell calls passed
+	// `background: true`, and 13 of 46 timed-out jobs had detached a process with `nohup … &` and
+	// then been reaped by the 120 s default. The pointer is the one place the model is already
+	// thinking about this job's lifetime, so the hint goes there — but only for a command that
+	// actually detached something, or it becomes noise on every long build.
+	const detached = handoffText("job-2", "nohup pnpm dev > .data/dev.log 2>&1 & sleep 12; cat .data/dev.log", win);
+	check("a detached command gets the background hint", /background: true/.test(detached), detached);
+	const plain = handoffText("job-3", "pnpm build", win);
+	check("a normal build does not", !/background: true/.test(plain), plain);
 }
 
 // ---------------------------------------------------------------- 4. wake text
@@ -391,6 +401,80 @@ console.log("\n4f. a runaway command cannot fill the disk");
 	check("the in-memory tail shows output newer than the frozen file", store.tail("job-1", 1).join("") === "NEWEST-AFTER-TRUNCATION", JSON.stringify(store.tail("job-1", 3)));
 	check("the file never received that output", !readFileSync(path, "utf8").includes("NEWEST-AFTER-TRUNCATION"));
 	await store.kill("job-1");
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4g. concurrent kills do not queue
+
+console.log("\n4g. a burst of kills overlaps instead of blocking the event loop");
+{
+	// Measured on session 01a1e3ad: 11 jobs were running when their 120 s timers fired and the wake
+	// said `timed out after 171s`. The extra 50.7 s was `spawnSync("taskkill")` — 1.1 s each here —
+	// running one after another on the event loop. The same pattern hit `kill --force` reaping several
+	// survivors of one command. Three jobs killed together must cost about one taskkill, not three.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const store = new JobStore({ sessionId: () => "killburst", wake: () => {}, log: () => {} }, root);
+	const ops = createJobkeeperOperations({ store, graceMs: 150 } as never);
+	await Promise.all([
+		ops.exec("sleep 30", process.cwd(), { onData: () => {} }),
+		ops.exec("sleep 30", process.cwd(), { onData: () => {} }),
+		ops.exec("sleep 30", process.cwd(), { onData: () => {} }),
+	]);
+	const live = store.running();
+	check("three jobs are running", live.length === 3, `got ${live.length}`);
+	// The defect was not total elapsed time — three serial 1.1 s taskkills still finish in ~3.3 s. It
+	// was that `spawnSync` froze the event loop for a second at a time, so every other job's timer,
+	// every wake and every tool result in the batch waited behind it. Measure the stall directly: a
+	// 10 ms interval that never fires for ~1 s is the regression, whatever the total is.
+	let worstStall = 0;
+	let last = Date.now();
+	const ticker = setInterval(() => {
+		const now = Date.now();
+		worstStall = Math.max(worstStall, now - last);
+		last = now;
+	}, 10);
+	const started = Date.now();
+	await Promise.all(live.map((job) => store.kill(job.id)));
+	const elapsed = Date.now() - started;
+	clearInterval(ticker);
+	check("all three are gone", store.running().length === 0, `still ${store.running().length}`);
+	check("the event loop is not frozen by a kill", worstStall < 500, `${worstStall}ms worst timer stall in ${elapsed}ms`);
+	check("concurrent kills do not serialise", elapsed < 6_000, `${elapsed}ms for 3 kills`);
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4h. old logs are pruned
+
+console.log("\n4h. session directories are pruned by age, never the current one");
+{
+	// Measured on this machine: 150 MB in 52 session directories, 148 MB of it one log from a
+	// crash-looping REPL. Nothing ever deleted them: `clearFiles()` is deliberately a no-op because a
+	// pointer names a log path, so the logs were kept forever with no upper bound.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const day = 24 * 60 * 60 * 1000;
+	const mk = (session: string, ageDays: number) => {
+		mkdirSync(join(root, session), { recursive: true });
+		writeFileSync(join(root, session, "job-1.log"), "x".repeat(1024));
+		writeFileSync(
+			join(root, session, "job-1.json"),
+			JSON.stringify({ id: "job-1", command: "echo hi", startedAt: Date.now() - ageDays * day, state: "exited", exitCode: 0, delivered: true }),
+		);
+		const when = new Date(Date.now() - ageDays * day);
+		utimesSync(join(root, session, "job-1.log"), when, when);
+		utimesSync(join(root, session, "job-1.json"), when, when);
+	};
+	mk("ancient", 40);
+	mk("stale", 20);
+	mk("recent", 1);
+	mk("current", 90);
+
+	const store = new JobStore({ sessionId: () => "current", wake: () => {}, log: () => {} }, root);
+	const pruned = store.pruneOldSessions();
+	check("two old sessions are removed", pruned.sessions === 2, JSON.stringify(pruned));
+	check("the bytes are reported", pruned.bytes >= 2048, JSON.stringify(pruned));
+	check("a recent session survives", existsSync(join(root, "recent")));
+	check("the current session survives however old it looks", existsSync(join(root, "current")));
+	check("the old ones are gone", !existsSync(join(root, "ancient")) && !existsSync(join(root, "stale")));
 	rmSync(root, { recursive: true, force: true });
 }
 

@@ -34,7 +34,7 @@
  * job that supposedly spawned it; and it never reports the extension host or its ancestors.
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 export interface ProcessSurvivor {
 	pid: number;
@@ -239,7 +239,17 @@ export function declaredPorts(command: string): number[] {
  * (`&amp;` in XML) before `stripInertText` existed.
  */
 export function mayHaveDetached(command: string): boolean {
-	if (process.platform !== "win32") return false;
+	return process.platform === "win32" && detachesShape(command);
+}
+
+/**
+ * The shape test behind `mayHaveDetached`, without the platform gate.
+ *
+ * The scan only runs on Windows (that is where a shell cannot see its grandchildren), but the same
+ * shape is what makes `background: true` the right choice anywhere: `nohup`, `start /b` and a bare
+ * `&` all mean "this outlives the shell". Used for the handoff hint.
+ */
+export function detachesShape(command: string): boolean {
 	const text = stripOperatorsInert(command);
 	// `nohup` and `start` are explicit detach requests.
 	if (/\bnohup\b/.test(text)) return true;
@@ -449,17 +459,41 @@ export async function scanSurvivors(query: SurvivorQuery): Promise<ProcessSurviv
  * Kill survivors with `taskkill /F /T`, returning the ones that are still there afterwards.
  *
  * Same reasoning as `killTree`: `/T` catches whatever is still parented, and whatever is left is
- * reported rather than assumed dead.
+ * reported rather than assumed dead. The kills run concurrently for the same reason `taskkill`
+ * itself is asynchronous: a `kill --force` reaping five pids used to block the event loop for
+ * 5 s, and a timeout burst made that worse because every timed-out job reaped its own set.
  */
 export async function killSurvivors(survivors: readonly ProcessSurvivor[]): Promise<ProcessSurvivor[]> {
-	for (const survivor of survivors) {
-		// `buffer` keeps taskkill's OEM-coded output from being decoded; only the status is used.
-		spawnSync("taskkill", ["/F", "/T", "/PID", String(survivor.pid)], {
-			encoding: "buffer",
-			timeout: 10_000,
-			windowsHide: true,
-		});
-	}
+	await Promise.all(
+		survivors.map(
+			(survivor) =>
+				new Promise<void>((resolve) => {
+					// `stdio: ignore` keeps taskkill's OEM-coded output from being decoded; only the status
+					// is used, and the localised text would be mojibake on any non-English Windows.
+					const child = spawn("taskkill", ["/F", "/T", "/PID", String(survivor.pid)], {
+						stdio: ["ignore", "ignore", "ignore"],
+						windowsHide: true,
+					});
+					const timer = setTimeout(() => {
+						try {
+							child.kill("SIGKILL");
+						} catch {
+							// Already gone.
+						}
+						resolve();
+					}, 10_000);
+					timer.unref?.();
+					child.once("error", () => {
+						clearTimeout(timer);
+						resolve();
+					});
+					child.once("close", () => {
+						clearTimeout(timer);
+						resolve();
+					});
+				}),
+		),
+	);
 	const remaining = survivors.filter((survivor) => alive(survivor.pid));
 	return remaining;
 }

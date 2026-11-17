@@ -29,6 +29,7 @@ import {
 	readSync,
 	readdirSync,
 	renameSync,
+	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
@@ -46,6 +47,9 @@ export type { ProcessSurvivor };
 export function defaultRoot(home = homedir()): string {
 	return join(home, ".pi", "agent", "jobkeeper");
 }
+
+/** How long a session's job logs are kept after its last write. */
+export const RETENTION_DAYS = 14;
 
 export type JobState = "running" | "exited" | "timeout" | "killed" | "aborted";
 
@@ -126,8 +130,13 @@ export interface StoreDeps {
 	 * check routinely finish inside the same second, and each separate steer costs a tool-step
 	 * boundary. Measured on a 220-job session: 221 wakes for 220 jobs, and 3 in a row on the same
 	 * second was common.
+	 *
+	 * Returns whether the message was actually handed to pi. One call is one message, however many
+	 * jobs it names, so the store's in-flight counter advances by one per `true` — not by the batch
+	 * size. A `false` means nothing was queued (shut down, no context) and must not leave the counter
+	 * claiming a wake is coming that never will.
 	 */
-	wake(records: readonly JobRecord[], text: string): void;
+	wake(records: readonly JobRecord[], text: string): boolean;
 	/** Session id, so two sessions do not share a job namespace. */
 	sessionId(): string;
 	/** Kill every job still running. Called on session shutdown. */
@@ -219,6 +228,20 @@ export class JobStore {
 	/** Finished jobs whose wake has not been delivered yet, so a burst becomes one message. */
 	private pendingWakes: JobRecord[] = [];
 	private wakeTimer: NodeJS.Timeout | undefined;
+	/**
+	 * Wakes handed to pi whose message has not entered the transcript yet.
+	 *
+	 * `deps.wake` returns as soon as pi has queued the steer; the message is drained after the
+	 * current assistant turn finishes its tool calls. In that gap `pendingWakes` is already empty and
+	 * `running()` is already empty, so `jobs wait` used to answer "nothing will wake you except the
+	 * user" — and a wake arrived 3 ms later. Measured on session 01a1e84b: 30 of 73 waits, and 59 of
+	 * 223 across the post-`jobs wait` sessions. The model then decided whether to end the turn while
+	 * holding a false statement.
+	 *
+	 * The caller tells the store when the message lands (`markWakeLanded`), because only it can see
+	 * `message_start`. Counting up without a matching count-down would lie in the other direction.
+	 */
+	private wakesInFlight = 0;
 	/**
 	 * Orphan scans still running. A wake waits for them: the first thing the model does with a
 	 * "job finished" is ask whether the thing it started is still holding a port.
@@ -474,8 +497,15 @@ export class JobStore {
 			record.delivered = true;
 			this.persist(record);
 		}
-		this.deps.wake(batch, this.wakeText(batch));
+		// One message, however many jobs it names: the in-flight counter tracks messages because that is
+		// what `message_start` reports, and one message is what a queued steer becomes.
+		if (this.deps.wake(batch, this.wakeText(batch))) this.wakesInFlight++;
 		return batch.length;
+	}
+
+	/** One queued wake has become a message in the transcript. */
+	markWakeLanded(): void {
+		if (this.wakesInFlight > 0) this.wakesInFlight--;
 	}
 
 	/**
@@ -708,12 +738,13 @@ export class JobStore {
 	}
 
 	/**
-	 * Completions already finished but still held by the coalesce window.
+	 * Completions that are about to arrive on their own: held by the coalesce window, or already
+	 * handed to pi and waiting for the end of this turn's tool calls.
 	 *
-	 * `jobs wait` must not say "nothing will wake you" while one of these is about to arrive.
+	 * `jobs wait` must not say "nothing will wake you" while one of these is on its way.
 	 */
 	pendingWakeCount(): number {
-		return this.pendingWakes.length;
+		return this.pendingWakes.length + this.wakesInFlight;
 	}
 
 	/**
@@ -886,11 +917,14 @@ export class JobStore {
 					if (!record.delivered) {
 						record.delivered = true;
 						this.persist(record);
-						this.deps.wake(
-							[record],
-							`[${record.id}] was running when the session reloaded; it is no longer supervised.\n` +
-								`log: ${shellReadablePath(this.logPath(record.id))}\nCheck the log with \`jobs log ${record.id}\` before replying.`,
-						);
+						if (
+							this.deps.wake(
+								[record],
+								`[${record.id}] was running when the session reloaded; it is no longer supervised.\n` +
+									`log: ${shellReadablePath(this.logPath(record.id))}\nCheck the log with \`jobs log ${record.id}\` before replying.`,
+							)
+						)
+							this.wakesInFlight++;
 					}
 				} else if (!record.delivered) {
 					// A finished job whose wake never left: the process died inside the coalesce window.
@@ -899,11 +933,14 @@ export class JobStore {
 					// nothing ever speaks about.
 					record.delivered = true;
 					this.persist(record);
-					this.deps.wake(
-						[record],
-						`[${record.id}] finished before the last reload and its wake was never delivered.\n` +
-							`log: ${shellReadablePath(this.logPath(record.id))}\nCheck it with \`jobs log ${record.id}\` before replying.`,
-					);
+					if (
+						this.deps.wake(
+							[record],
+							`[${record.id}] finished before the last reload and its wake was never delivered.\n` +
+								`log: ${shellReadablePath(this.logPath(record.id))}\nCheck it with \`jobs log ${record.id}\` before replying.`,
+						)
+					)
+						this.wakesInFlight++;
 				}
 				// Registered either way: this is what makes the pointer in the wake resolvable.
 				this.jobs.set(record.id, record);
@@ -923,5 +960,65 @@ export class JobStore {
 	clearFiles(): void {
 		// Intentionally does nothing to the log files. Sidecars are rewritten on the next start by
 		// `reconcile()`; the logs are the evidence and are left for the user to remove.
+	}
+
+	/**
+	 * Delete session directories that have not been written to in `RETENTION_DAYS`.
+	 *
+	 * Logs are deliberately kept across sessions — the pointer a model was given names a path and may
+	 * be read after the session ends — but nothing ever deleted them, so they accumulated without
+	 * bound. Measured on this machine: 150 MB over 52 sessions, most of it one 148 MB log from a
+	 * crash-looping Python REPL before the byte budget existed.
+	 *
+	 * Age is the last write in the directory, not the directory name: a sidecar is rewritten when a
+	 * job finishes, so an old session that was resumed is not deleted out from under the model.
+	 * Nothing here touches the current session. Returns what it removed, for the log line.
+	 */
+	pruneOldSessions(now = Date.now(), keepMs = RETENTION_DAYS * 24 * 60 * 60 * 1000): { sessions: number; bytes: number } {
+		const cutoff = now - keepMs;
+		const current = this.deps.sessionId();
+		let sessions = 0;
+		let bytes = 0;
+		let entries: string[];
+		try {
+			entries = readdirSync(this.root);
+		} catch {
+			return { sessions: 0, bytes: 0 };
+		}
+		for (const entry of entries) {
+			if (entry === current) continue;
+			const dir = join(this.root, entry);
+			try {
+				if (!statSync(dir).isDirectory()) continue;
+				const files = readdirSync(dir);
+				// Age is the newest *file* write in the directory, not the directory's own mtime: creating a
+				// subdirectory updates the parent, so a fresh mkdir would otherwise make an old session look
+				// young forever. An empty directory falls back to its own mtime.
+				let newest = 0;
+				for (const file of files) {
+					try {
+						newest = Math.max(newest, statSync(join(dir, file)).mtimeMs);
+					} catch {
+						// A file vanished between readdir and stat; ignore it.
+					}
+				}
+				if (newest === 0) newest = statSync(dir).mtimeMs;
+				if (newest > cutoff) continue;
+				let size = 0;
+				for (const file of files) {
+					try {
+						size += statSync(join(dir, file)).size;
+					} catch {
+						// Same race as above.
+					}
+				}
+				rmSync(dir, { recursive: true, force: true });
+				sessions++;
+				bytes += size;
+			} catch {
+				// A directory we cannot read or remove is not worth failing a session over.
+			}
+		}
+		return { sessions, bytes };
 	}
 }
