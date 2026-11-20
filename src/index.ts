@@ -326,13 +326,13 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			label: "Jobs",
 			description:
 				"Background jobs started by bash or powershell in this session. " +
-				"`list` shows them (running + the most recent finished), `log` shows one job's tail, " +
+				"`list` shows them (running + the most recent finished), `log` reads one job's output for inspection, " +
 				"`kill` stops one that is still running. `wait` ends your turn and lets the next job " +
 				"completion wake you. It cannot start commands.",
 			promptSnippet: "Inspect, kill, or wait on background shell jobs",
 			promptGuidelines: [
-				"A job's completion reaches you by itself; call `jobs` only when you genuinely need more than the pointer gave you.",
-				"`jobs wait` is how you stop: it ends the turn and the next completion brings you back. Do not call anything else after it.",
+				'If all you need is a job completion, call `jobs` with `action: "wait"` by itself. It ends the turn and the next completion wakes you.',
+				"Use `jobs log` when you need specific output to decide what to do, such as checking readiness or diagnosing a stall.",
 				"`jobs list` skips older finished jobs by default; `all: true` shows them. Calling `list` twice teaches nothing new.",
 				"`jobs kill` is for a job that is wrong or no longer wanted. Killing one you are waiting for is not faster than the wake.",
 				"`jobs kill` with `force: true` also kills what the command left behind (`nohup … &` servers).",
@@ -454,11 +454,16 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 						: record.state === "running"
 							? "(no output yet — the job is still running)"
 							: "(no output)";
+				const output = [head, `log: ${shellReadablePath(s.logPath(id))}${survivors}`];
+				if (record.state === "running") {
+					output.push('If you only need completion, call `jobs` with `action: "wait"` by itself. The next completion wakes you.');
+				}
+				output.push(body);
 				const result: JobsResult = {
 					content: [
 						{
 							type: "text",
-							text: [head, `log: ${shellReadablePath(s.logPath(id))}${survivors}`, body].join("\n"),
+							text: output.join("\n"),
 						},
 					],
 					details: { action: "log", id },
