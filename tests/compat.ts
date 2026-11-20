@@ -8,7 +8,7 @@
  * Run: bun run tests/compat.ts
  */
 
-import { getShellConfig } from "@earendil-works/pi-coding-agent";
+import { discoverAndLoadExtensions, getShellConfig } from "@earendil-works/pi-coding-agent";
 import {
 	createJobkeeperOperations,
 	DEFAULT_GRACE_MS,
@@ -220,6 +220,43 @@ console.log("\n14. `background` extends bash's schema without changing it");
 	check("a normal call still validates", Value.Check(extended, { command: "echo hi" }));
 	check("a background call validates", Value.Check(extended, { command: "echo hi", background: true }));
 	check("a call without a command does not", !Value.Check(extended, { background: true }));
+}
+
+console.log("\n15. session startup reads settings after pi binds the extension runtime");
+{
+	// pi loads the factory with throwing action stubs, then binds getSettings before session_start.
+	// Loading the real extension catches the early read that isolated policy tests missed.
+	const { extensions, errors, runtime } = await discoverAndLoadExtensions(
+		[join(import.meta.dir, "../src/index.ts")],
+		root,
+		root,
+	);
+	const extension = extensions[0];
+	check("pi loads jobkeeper", !!extension && errors.length === 0, JSON.stringify(errors));
+	if (extension) {
+		runtime.getSettings = () => ({ shellDefaultTimeout: 1800, shellMaxTimeout: 3600 });
+		runtime.appendEntry = () => {};
+		for (const handler of extension.handlers.get("session_start") ?? []) {
+			await handler({ type: "session_start", reason: "startup" }, { mode: "print" });
+		}
+
+		const shellCall = async (toolName: string, input: { timeout?: number; background?: boolean } = {}) => {
+			for (const handler of extension.handlers.get("tool_call") ?? []) {
+				await handler({ type: "tool_call", toolName, input }, { mode: "print" });
+			}
+			return input.timeout;
+		};
+		check("bash takes the configured default", (await shellCall("bash")) === 1800);
+		check("PowerShell takes the configured default", (await shellCall("powershell")) === 1800);
+		check("an explicit timeout takes the configured cap", (await shellCall("bash", { timeout: 7200 })) === 3600);
+		check("a background call skips the configured default", (await shellCall("bash", { background: true })) === undefined);
+
+		const promptGuidelines: string[] = [];
+		for (const handler of extension.handlers.get("before_agent_start") ?? []) {
+			await handler({ type: "before_agent_start", systemPromptOptions: { promptGuidelines } }, { mode: "print" });
+		}
+		check("the model sees the applied default and cap", promptGuidelines.some((line) => /default 1800 seconds.*3600s/.test(line)));
+	}
 }
 
 rmSync(root, { recursive: true, force: true });
