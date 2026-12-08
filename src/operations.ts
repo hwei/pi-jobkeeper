@@ -101,21 +101,39 @@ export interface Spawner {
 	label: string;
 }
 
+/**
+ * pi 1.8.0's `SHELL_COMMAND_ENV_VAR` (breaking change, 2026-12-03). `getShellConfig()` now returns
+ * `commandTransport: "env"` for Git Bash on Windows and puts the command in this variable instead
+ * of after `args`, because argv mangles long commands and backslashes ([#12340]). An extension that
+ * still appends the command to `args` runs the wrapper without its payload and every call fails
+ * with `bash: line 1: PI_BASH_COMMAND: pi: the command was not passed in PI_BASH_COMMAND`, exit 127
+ * — exactly what happened here on 2026-12-08, the first day after the 1.8.0 upgrade.
+ *
+ * Not imported from pi: `peerDependencies` resolves to whatever pi the host runs, and the types
+ * pinned in this package's `node_modules` are 1.5.0, which has no such export.
+ */
+const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+
 /** bash, resolved through pi's own shell config so `shellPath` is honoured. */
 export function bashSpawner(shellPath?: string): Spawner {
 	return {
 		label: "bash",
 		spawn(command, cwd, env) {
 			const shell = getShellConfig(shellPath);
-			const fromStdin = shell.commandTransport === "stdin";
-			const args = fromStdin ? [...shell.args] : [...shell.args, command];
+			// "env" is new in pi 1.8.0 and is not in the 1.5.0 types, hence the widened shape.
+			const transport = (shell as { commandTransport?: string }).commandTransport;
+			const fromStdin = transport === "stdin";
+			const fromEnv = transport === "env";
+			// stdin and env both carry the command outside argv; only legacy argv appends it.
+			const args = fromStdin || fromEnv ? [...shell.args] : [...shell.args, command];
+			const baseEnv = env ?? process.env;
 			const child = spawn(shell.shell, args, {
 				cwd,
 				// POSIX needs its own process group so the tree can be signalled as a group. On
 				// Windows `taskkill /T` walks recorded parent pids instead, and `detached: true`
 				// there is what makes a child outlive a shell that exits.
 				detached: process.platform !== "win32",
-				env: env ?? process.env,
+				env: fromEnv ? { ...baseEnv, [SHELL_COMMAND_ENV_VAR]: command } : baseEnv,
 				stdio: [fromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 				windowsHide: true,
 			});

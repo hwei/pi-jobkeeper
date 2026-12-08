@@ -53,6 +53,14 @@ All four must pass. `tests/harness.ts` holds the shared `check`/`done` helpers.
   `src/survivors.ts` exists.
 - **Never run PowerShell through bash** — blocked by `~/.pi/agent/extensions/no-bash-pwsh.ts`, and
   the guard is right: bash eats `$env:` and the UTF-8 preamble before pwsh sees them.
+- **pi 1.8.0 moved the bash command out of argv on Windows** (breaking change, 2026-12-03,
+  [pi#12340]). `getShellConfig()` returns `commandTransport: "env"` for Git Bash and expects the
+  command in `PI_BASH_COMMAND`; appending it to `args` instead runs the wrapper with no payload and
+  every call fails with `bash: line 1: PI_BASH_COMMAND: pi: the command was not passed in
+  PI_BASH_COMMAND` (exit 127). `src/operations.ts` `bashSpawner` therefore handles `"env"`
+  alongside `"stdin"`; the stale 1.5.0 types under `node_modules` (only `"argv" | "stdin"`) hid it
+  for a day, so `tests/compat.ts` now runs against the host's pi through a junction and fails 12
+  checks if this regresses. Any new spawn site must ask `commandTransport`, never assume argv.
 
 ## Where things live
 
