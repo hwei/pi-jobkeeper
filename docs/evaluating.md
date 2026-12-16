@@ -41,7 +41,7 @@ session               jobs jCalls wait  wake  slpCmd  slpN  loop slpTail  t/o   
 ## 2. The baseline
 
 Measured by running this script against the session recorded in
-`docs/improv-2026-11-10.md` (session `01a1c432-1f92-7540-8a51-c1b810b1257e`, 83 MB, 220 jobs):
+`docs/improv-2026-11-10.md` (session `<baseline-session-id>`, 83 MB, 220 jobs):
 
 ```
 jobs        220        215 exited, 5 timeout
@@ -60,7 +60,7 @@ wakes       220        exactly one per job — no coalescing
 
 ```sh
 python tools/measure.py --calibrate \
-  "C:/Users/willhuang/.pi/agent/sessions/--F--C3-c3-client-tree4--/2026-11-10T06-43-01-651Z_01a1c432-1f92-7540-8a51-c1b810b1257e.jsonl"
+  "C:/Users/<user>/.pi/agent/sessions/--F--work-project--/2026-11-10T06-43-01-651Z_<baseline-session-id>.jsonl"
 ```
 
 It must print `calibrated: the tool reproduces the recorded baseline.` and exit 0. If it prints
@@ -102,7 +102,7 @@ tool call does not feel like waiting.
 | `slpTail` | 25 | near 0 |
 | `slpCmd` | 180/220 = 82% | well under 82%. Some sleeps are legitimate (`adb shell input …; sleep 2`) and should stay |
 | `badWait` | 0 (feature did not exist) | **must be 0.** A non-zero value means `wait` is contradicting a wake that is already in flight |
-| `wake/job` | 1.0 | **< 1** in a session that keeps several jobs in flight. Exactly 1.0 in a session that waits on one job at a time is correct: measured on `01a1e84b`, 64% of jobs ended while nothing else was running, so there was nothing to coalesce |
+| `wake/job` | 1.0 | **< 1** in a session that keeps several jobs in flight. Exactly 1.0 in a session that waits on one job at a time is correct: measured on `<session-id>`, 64% of jobs ended while nothing else was running, so there was nothing to coalesce |
 | `t/o` | 5 | 0 or near it, once long builds use `background: true` |
 | `jobs` total calls | 1 | many more, and mostly `wait` / `log`, not `list` |
 | `survivor jobs` | 0 (feature did not exist) | > 0 in any session that runs a resident server, with `jobs kill … force=true` in the transcript |
@@ -117,7 +117,7 @@ loop and the `sleep N; tail` pair.
 |---|---|
 | `wait` stays 0 across sessions | extension not reloaded, or the bash `promptGuidelines` do not name it. Check `jobs` actions: all `log`/`list` means the model is using the tool but not that action |
 | `wait` > 0 but the model keeps talking after it | `terminate: true` is advisory in pi: it only ends the run when **every** finalized result in the batch is terminating. A `jobs wait` issued in parallel with another tool call in the same assistant message will not end the turn |
-| `wake/job` exactly 1.0 over a long session | first check the job timelines: if most jobs ended with no other job running, or consecutive `endedAt`s are never within the 1.5 s window, 1.0 is the correct answer and coalescing had nothing to merge. Measured on `01a1e84b`: 0 pairs of jobs ended within 1.5 s of each other, because the workflow waits on each job before starting the next |
+| `wake/job` exactly 1.0 over a long session | first check the job timelines: if most jobs ended with no other job running, or consecutive `endedAt`s are never within the 1.5 s window, 1.0 is the correct answer and coalescing had nothing to merge. Measured on `<session-id>`: 0 pairs of jobs ended within 1.5 s of each other, because the workflow waits on each job before starting the next |
 | `badWait` > 0 | a `jobs wait` answered "No running jobs" while a completion was already queued but not yet drained into the transcript. The counter is `pendingWakeCount()` in `src/jobstore.ts`; if this regresses, `markWakeLanded()` is probably not being called from the `message_start` handler |
 | `t/o` still 5-ish | `background: true` is not being used, or a long build is not passing it |
 | `survivor jobs` 0 but the transcript shows manual `Get-NetTCPConnection` / `Stop-Process` | tier 1 did not match: the port was probably passed as `$VAR` rather than a literal, so it fell to tier 2 and missed |
@@ -165,12 +165,12 @@ wakes = sum(
 
 Job records live at `~/.pi/agent/jobkeeper/<session-uuid>/job-N.json`, with a `command`, `state`,
 `startedAt`, `endedAt`, and `survivors` when the orphan scan found something. The session UUID is in
-the transcript filename: `2026-11-10T06-43-01-651Z_01a1c432-….jsonl`.
+the transcript filename: `2026-11-10T06-43-01-651Z_<baseline-session-id>-….jsonl`.
 
 ## 7. What a measurement found on 2026-11-17, and what it changed
 
 Measured over 11 sessions / 382 jobs since `jobs wait` shipped, plus a deep read of session
-`01a1e84b` (drift-foundry, 76 jobs, 73 waits):
+`<session-id>` (76 jobs, 73 waits):
 
 ```
 wait        223   the action is in the workflow, not just in the prompt
@@ -192,7 +192,7 @@ Four things were fixed, each with the failure it prevents:
 | `pruneOldSessions()` deletes session dirs untouched for 14 days, never the current one | 150 MB of logs over 52 sessions, 148 MB of it one pre-budget crash-loop log |
 
 `wake/job = 1.0` was **not** a defect. The workflow waits on one job before starting the next, so
-there was nothing to coalesce: in `01a1e84b`, 0 pairs of jobs ended within the 1.5 s window. Judge
+there was nothing to coalesce: in `<session-id>`, 0 pairs of jobs ended within the 1.5 s window. Judge
 coalescing by whether concurrent jobs exist, not by the ratio alone.
 
 One limit worth knowing when reading the survivor numbers: the scan works from the *command text*.

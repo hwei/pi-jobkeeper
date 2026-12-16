@@ -62,7 +62,7 @@ console.log("\n1. the documented backslash trap");
 
 console.log("\n2. forward slashes and drive paths");
 {
-	const { out, code } = await run("cd /f/temp && pwd && test -d . && echo DIR_OK");
+	const { out, code } = await run("cd /c && pwd && test -d . && echo DIR_OK");
 	check("POSIX drive path resolves", code === 0 && /DIR_OK/.test(out), out);
 }
 
@@ -124,7 +124,7 @@ console.log("\n8. python is the real one, not the Store stub");
 
 console.log("\n9. a git command against a real repo");
 {
-	const { out, code } = await run("git -C /f/interesting/pi-jobkeeper rev-parse --is-inside-work-tree 2>/dev/null || echo NOT_A_REPO");
+	const { out, code } = await run("git rev-parse --is-inside-work-tree 2>/dev/null || echo NOT_A_REPO");
 	check("git runs without the OpenSSH PATH override breaking it", code === 0, `${code}: ${out.trim().slice(0, 80)}`);
 }
 

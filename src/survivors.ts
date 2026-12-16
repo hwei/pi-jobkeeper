@@ -38,7 +38,7 @@ import { spawn } from "node:child_process";
 
 /**
  * Written into the command line of the process-table probe `listProcesses` spawns, so its own
- * process can never be matched as a survivor. Measured 2026-12-15 (job-6 in 01a27861): the probe
+ * process can never be matched as a survivor. Measured on 2026-12-15 (job-6): the probe
  * ran the same `Get-CimInstance Win32_Process` script the job had just run, shared both tokens, and
  * was reported back to the model as a leaked process — `jobs kill job-6 force=true` pointed at
  * jobkeeper's own scanner.
@@ -61,7 +61,7 @@ interface SnapshotRow {
 
 /**
  * Shell keywords, builtins and launcher names. Matching one of these proves nothing: every job in a
- * session whose command starts with `cd /f/C3/…` would match every other job's `cd`.
+ * session whose command starts with `cd /f/work/…` would match every other job's `cd`.
  */
 const GENERIC = new Set([
 	"bash", "bash.exe", "sh", "sh.exe", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh",
@@ -156,13 +156,13 @@ export function stripOperatorsInert(command: string): string {
  *
  * The whole path is the wrong unit in both directions:
  *
- *   - `/f/C3/c3-client-tree4` is a `cd` target shared by every job in a repo, so matching it proves
+ *   - `/f/work/my-app` is a `cd` target shared by every job in a repo, so matching it proves
  *     nothing — it would let one job's `kill force` take a sibling's server.
  *   - `Tools/device_debug/serve_overlay.py` is exactly the thing that identifies the worker, and
  *     dropping it (as the first version did) made a real orphan scan find nothing at all.
  *
  * So a path contributes its **basename**, and only when that basename looks like a file. A bare
- * directory (`c3-client-tree4`) contributes nothing.
+ * directory (`my-app`) contributes nothing.
  */
 function pathToken(token: string): string | undefined {
 	const looksLikePath = token.startsWith("/") || /^[A-Za-z]:[\\/]/.test(token) || /[\\/]/.test(token);
@@ -196,7 +196,7 @@ export function distinctiveTokens(command: string): string[] {
 		// A flag *name* is not an identity: `--port` appears on every server ever started. Its value
 		// is (`8766` below). Same for `--patch`, `--res-url`, `-m`.
 		if (token.startsWith("-")) continue;
-		// A path contributes its basename, or nothing at all. `/f/C3/c3-client-tree4` must not fall
+		// A path contributes its basename, or nothing at all. `/f/work/my-app` must not fall
 		// through to the plain-token branch: it is a `cd` target shared by every job in the repo.
 		if (token.startsWith("/") || /^[A-Za-z]:[\\/]/.test(token) || /[\\/]/.test(token)) {
 			const fromPath = pathToken(token);

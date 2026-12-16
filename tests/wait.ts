@@ -255,7 +255,7 @@ console.log("\n13. a finished job whose wake never left is reported on the next 
 
 console.log("\n14. `wait` does not deny a wake that is already on its way");
 {
-	// Measured on session 01a1e84b: job-2 ended at 07:04:42.353, the model asked `jobs wait` at
+	// Measured on session <session-id>: job-2 ended at 07:04:42.353, the model asked `jobs wait` at
 	// 07:04:44.345, the answer was "No running jobs; nothing will wake you except the user", and the
 	// wake landed at 07:04:44.351 — 3 ms later. 30 of 73 waits in that session, 59 of 223 across the
 	// post-`jobs wait` sessions. `flushWakes()` had handed the message to pi, but a steer is drained

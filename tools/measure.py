@@ -54,7 +54,7 @@ UUID_RE = re.compile(r"_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 #
 # The baseline, measured by running this script against the session in
-# docs/improv-2026-11-10.md: 01a1c432-1f92-7540-8a51-c1b810b1257e.
+# docs/improv-2026-11-10.md: <baseline-session-id>.
 #
 # These are *this script's* numbers, not the ones written by hand in that proposal. The two differ
 # in two columns, and the reasons are worth knowing before either is trusted:
@@ -90,7 +90,7 @@ BASELINE = {
 def project_sessions_dir(cwd=None):
     """pi names a project's session directory after its cwd, with separators turned into '-'.
 
-    `F:/interesting/pi-jobkeeper` becomes `--F--interesting-pi-jobkeeper--`: every `:` and every
+    `F:/work/my-app` becomes `--F--work-my-app--`: every `:` and every
     path separator becomes `-`, and the whole thing is wrapped in `--`.
     """
     base = os.path.join(os.path.expanduser("~"), ".pi", "agent", "sessions")
@@ -268,7 +268,7 @@ def read_transcript(path):
 def misleading_waits(events):
     """Count `jobs wait` calls that denied a wake which then arrived at the same tool step.
 
-    Session 01a1e84b, 07:04:44: the wait result said "No running jobs; nothing will wake you except
+    Session <session-id>, 07:04:44: the wait result said "No running jobs; nothing will wake you except
     the user" and the jobkeeper steer landed 3 ms later, in the same batch of tool results. The
     cause was a completion already handed to pi but not yet drained into the transcript, which the
     store counted as neither running nor pending.

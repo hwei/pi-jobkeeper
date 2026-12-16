@@ -1,7 +1,7 @@
 /**
  * Refuse a pure wait.
  *
- * The incident this exists for (session 01a1be67, 04:09 UTC):
+ * The incident this exists for (session <session-id>, 04:09 UTC):
  *
  *     04:09:00  bash {"command": "sleep 100; echo waited"}
  *     04:09:42  the monitored suite exited 0   <- its completion cannot be delivered

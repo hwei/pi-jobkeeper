@@ -106,7 +106,7 @@ function posixGroupKill(pid: number, signal: NodeJS.Signals): string {
  * one pid dies.
  *
  * Asynchronous on purpose. `spawnSync` measures 1.1 s per call on this machine, and a job timeout
- * fires for every concurrent job at once: in session 01a1e3ad, 11 jobs were running when their
+ * fires for every concurrent job at once: in session <session-id>, 11 jobs were running when their
  * 120 s timers fired, and the reported "timed out after 171s" was 50.7 s of taskkill calls queued
  * behind each other on the event loop — the timeout was never that long. Awaiting `close` lets the
  * kills overlap, and the event loop keeps serving wakes, tool calls and the summary while they run.

@@ -32,7 +32,7 @@ console.log("1. inert text is not a shell operator");
 	// Measured on a 220-job session: 9 of 22 "may have detached" jobs were a Python heredoc whose
 	// payload happened to contain XML (`&amp;`, `<displayList>`). No process was ever started by
 	// those `&`s, and each one would have cost a 1.1 s process-table scan.
-	const heredoc = `cd /f/C3 && python - <<'PY'\nimport io\nnew = '''<component mask="n48"><x>&amp;</x></component>'''\nPY`;
+	const heredoc = `cd /f/work && python - <<'PY'\nimport io\nnew = '''<component mask="n48"><x>&amp;</x></component>'''\nPY`;
 	check("a heredoc body is blanked", !stripInertText(heredoc).includes("&amp;"), JSON.stringify(stripInertText(heredoc)));
 	check("an XML ampersand is not a background operator", !mayHaveDetached(heredoc), heredoc.slice(0, 60));
 	check("a quoted ampersand is not one either", !mayHaveDetached("echo 'a & b'"), "echo 'a & b'");
@@ -48,7 +48,7 @@ console.log("1. inert text is not a shell operator");
 	check("&> is not a detach", !mayHaveDetached("echo hi &> /dev/null"), "echo hi &> /dev/null");
 
 	// PowerShell's call operator starts a command; it does not detach one. Measured in job-6,
-	// session 01a27861 (2026-12-15): `& powershell.exe ...` got the background hint and a false
+	// 2026-12-15: `& powershell.exe ...` got the background hint and a false
 	// survivor scan.
 	check(
 		"a leading PowerShell call operator is not a detach",
@@ -96,7 +96,7 @@ console.log("\n3. survivor detection does not guess");
 	check("a quoted & is still not an operator", !mayHaveDetached('echo "a & b" && sleep 1'), 'echo "a & b" && sleep 1');
 	check("a real & next to quoted args is", mayHaveDetached('nohup python "my script.py" --port 9000 > "out log.txt" 2>&1 & sleep 2'), "quoted args + real &");
 
-	const server = "cd /f/C3/c3-client-tree4 && nohup python Tools/device_debug/serve_overlay.py --port 8766 > .tmp/verify/overlay.log 2>&1 & sleep 12";
+	const server = "cd /f/work/my-app && nohup python Tools/device_debug/serve_overlay.py --port 8766 > .tmp/verify/overlay.log 2>&1 & sleep 12";
 	// A command that backgrounds something is worth scanning; a plain build is not.
 	check("a backgrounded command can detach", mayHaveDetached(server), server);
 	check("a plain command is not scanned", !mayHaveDetached("npm run build"), "npm run build");
@@ -105,9 +105,9 @@ console.log("\n3. survivor detection does not guess");
 	check("the script name survives as a token", tokens.includes("serve_overlay.py"), JSON.stringify(tokens));
 	check("launchers and builtins do not", !tokens.some((t) => ["cd", "nohup", "python", "export", "sleep"].includes(t)), JSON.stringify(tokens));
 	check("the port survives as a token", tokens.includes("8766"), JSON.stringify(tokens));
-	// A bare repo path used to become a token (`/f/C3/c3-client-tree4`), which every job in the repo
+	// A bare repo path used to become a token (`/f/work/my-app`), which every job in the repo
 	// matches. It must not: that is how one job's `kill force` takes a sibling's server.
-	check("a bare repo path is not a token", !tokens.some((t) => t.includes("c3-client-tree4")), JSON.stringify(tokens));
+	check("a bare repo path is not a token", !tokens.some((t) => t.includes("my-app")), JSON.stringify(tokens));
 	check("a flag name is not a token", !tokens.includes("--port"), JSON.stringify(tokens));
 
 	// Two different servers in the same directory must not be confused. This is the false positive

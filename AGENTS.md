@@ -6,11 +6,11 @@ completion reaches the model as a steer. Everything is measured, so **read
 
 ## Before you change behaviour
 
-1. Read `docs/evaluating.md`. It defines the baseline (session `01a1c432-…`, 220 jobs), what each
+1. Read `docs/evaluating.md`. It defines the baseline (session `<baseline-session-id>-…`, 220 jobs), what each
    metric means, and what "better" looks like.
 2. Calibrate the measuring tool:
    ```sh
-   python tools/measure.py --calibrate "C:/Users/willhuang/.pi/agent/sessions/--F--C3-c3-client-tree4--/2026-11-10T06-43-01-651Z_01a1c432-1f92-7540-8a51-c1b810b1257e.jsonl"
+   python tools/measure.py --calibrate "C:/Users/<user>/.pi/agent/sessions/--F--work-project--/2026-11-10T06-43-01-651Z_<baseline-session-id>.jsonl"
    ```
    It must print `calibrated` and exit 0. `DRIFT` means the script no longer reproduces the
    baseline and no later comparison means anything. Fix that first.

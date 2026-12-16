@@ -161,7 +161,7 @@ Full output: /c/Users/…/job-164.log (killed by the call timeout at 120s if sti
 
 ## Why `steer` and not `followUp`
 
-pi drains a `followUp` only after the whole agent loop ends. Measured on session `01a1aecd`:
+pi drains a `followUp` only after the whole agent loop ends. Measured on session `<session-id>`:
 four jobs finished 90–148 s before their messages were delivered, and each one then started an
 extra turn.
 
@@ -188,15 +188,23 @@ channel open: a tool call that blocks for 100 s holds every queued steer behind 
 
 ## Install
 
+From GitHub:
+
 ```sh
-pi install F:\interesting\pi-jobkeeper
+pi install git:github.com/hwei/pi-jobkeeper
 # then /reload
 ```
 
-Or load it for one session without touching settings:
+From npm (once published):
 
 ```sh
-pi -ne -e F:/interesting/pi-jobkeeper/src/index.ts
+pi install npm:@hwei/pi-jobkeeper
+```
+
+Or load it for one session from a checkout without touching settings:
+
+```sh
+pi -ne -e ./src/index.ts
 ```
 
 ## Configuration

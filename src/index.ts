@@ -91,7 +91,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	 *
 	 * `steer` is the whole point: a `followUp` is drained only after the agent loop ends, so a job
 	 * that finished mid-run was announced 148 s late and started an extra run afterwards (measured,
-	 * session 01a1aecd). A steer is drained at the next tool step of the same run, and when the
+	 * session <session-id>). A steer is drained at the next tool step of the same run, and when the
 	 * model has settled it starts a turn on its own.
 	 *
 	 * Takes a batch because the store coalesces completions that land together; `details` names every
@@ -382,7 +382,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					// A completion inside the coalesce window, or one already handed to pi and still waiting
 					// to be drained into this turn, is about to arrive on its own. Saying "nothing will wake
 					// you" there would be a lie the model could act on — measured, 30 of 73 waits in
-					// session 01a1e84b were followed by a wake within 3 ms.
+					// session <session-id> were followed by a wake within 3 ms.
 					const pending = s.pendingWakeCount();
 					const result: JobsResult = {
 						content: [{ type: "text", text: waitText(running, pending) }],

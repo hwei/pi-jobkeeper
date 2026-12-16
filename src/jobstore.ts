@@ -6,7 +6,7 @@
  *
  * 1. A completion is sent with `deliverAs: "steer"`, never `"followUp"`.
  *    pi drains a follow-up only after the whole agent loop ends, so a job that finished 90 s into a
- *    run was announced 148 s late (measured, session 01a1aecd: m6 ended 03:09:25, its message
+ *    run was announced 148 s late (measured, session <session-id>: m6 ended 03:09:25, its message
  *    arrived 03:11:54). A steer is drained at the next tool step of the same run, and once the
  *    model has settled it starts a turn by itself.
  *
@@ -234,7 +234,7 @@ export class JobStore {
 	 * `deps.wake` returns as soon as pi has queued the steer; the message is drained after the
 	 * current assistant turn finishes its tool calls. In that gap `pendingWakes` is already empty and
 	 * `running()` is already empty, so `jobs wait` used to answer "nothing will wake you except the
-	 * user" — and a wake arrived 3 ms later. Measured on session 01a1e84b: 30 of 73 waits, and 59 of
+	 * user" — and a wake arrived 3 ms later. Measured on session <session-id>: 30 of 73 waits, and 59 of
 	 * 223 across the post-`jobs wait` sessions. The model then decided whether to end the turn while
 	 * holding a false statement.
 	 *

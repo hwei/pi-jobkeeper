@@ -128,7 +128,7 @@ console.log("\n3b. the log path in the pointer must be runnable as printed");
 {
 	// Built from parts: a literal Windows path in a TS string is an escape minefield.
 	const BS = String.fromCharCode(92);
-	const win = ["C:", "Users", "willhuang", ".pi", "agent", "jobkeeper", "abc", "job-1.log"].join(BS);
+	const win = ["C:", "Users", "dev", ".pi", "agent", "jobkeeper", "abc", "job-1.log"].join(BS);
 	const shown = shellReadablePath(win);
 	if (process.platform === "win32") {
 		// Git Bash eats backslashes, so the printed path must not contain any.
@@ -408,7 +408,7 @@ console.log("\n4f. a runaway command cannot fill the disk");
 
 console.log("\n4g. a burst of kills overlaps instead of blocking the event loop");
 {
-	// Measured on session 01a1e3ad: 11 jobs were running when their 120 s timers fired and the wake
+	// Measured on session <session-id>: 11 jobs were running when their 120 s timers fired and the wake
 	// said `timed out after 171s`. The extra 50.7 s was `spawnSync("taskkill")` — 1.1 s each here —
 	// running one after another on the event loop. The same pattern hit `kill --force` reaping several
 	// survivors of one command. Three jobs killed together must cost about one taskkill, not three.

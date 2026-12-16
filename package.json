@@ -1,16 +1,35 @@
 {
-  "name": "pi-jobkeeper",
+  "name": "@hwei/pi-jobkeeper",
   "version": "0.1.0",
   "description": "Keep the turn moving: a bash command that outlives a short grace period becomes a job with a pointer, and its completion wakes the agent. Windows process-tree aware.",
   "type": "module",
   "license": "MIT",
-  "private": true,
+  "private": false,
+  "author": "hwei",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hwei/pi-jobkeeper.git"
+  },
+  "homepage": "https://github.com/hwei/pi-jobkeeper#readme",
+  "bugs": {
+    "url": "https://github.com/hwei/pi-jobkeeper/issues"
+  },
   "pi": {
     "extensions": ["./src/index.ts"]
   },
   "keywords": ["pi-package", "pi-extension", "bash", "background", "jobs", "windows"],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun run tests/smoke.ts && bun run tests/wait.ts && bun run tests/survivors.ts"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "^25.7.0",
+    "typebox": "1.3.27",
+    "typescript": "^6.0.2"
   }
 }
