@@ -198,7 +198,7 @@ pi install git:github.com/hwei/pi-jobkeeper
 From npm (once published):
 
 ```sh
-pi install npm:@hwei/pi-jobkeeper
+pi install npm:@h00w/pi-jobkeeper
 ```
 
 Or load it for one session from a checkout without touching settings:

@@ -1,5 +1,5 @@
 {
-  "name": "@hwei/pi-jobkeeper",
+  "name": "@h00w/pi-jobkeeper",
   "version": "0.1.0",
   "description": "Keep the turn moving: a bash command that outlives a short grace period becomes a job with a pointer, and its completion wakes the agent. Windows process-tree aware.",
   "type": "module",

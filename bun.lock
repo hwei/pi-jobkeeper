@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@hwei/pi-jobkeeper",
+      "name": "@h00w/pi-jobkeeper",
       "devDependencies": {
         "@earendil-works/pi-coding-agent": "1.10.0",
         "@types/node": "^25.7.0",
