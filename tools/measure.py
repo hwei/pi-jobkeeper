@@ -33,6 +33,7 @@ Exit code is always 0: this is an observation tool, not a gate.
 """
 
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -117,6 +118,21 @@ def percentile(values, p):
     return ordered[index]
 
 
+def timestamp_ms(value):
+    """Milliseconds since epoch from an ISO timestamp or numeric value, or None."""
+    if isinstance(value, (int, float)):
+        return int(value)
+    if not value:
+        return None
+    try:
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return int(datetime.datetime.fromisoformat(text).timestamp() * 1000)
+    except (ValueError, TypeError, OSError):
+        return None
+
+
 def sleeps_in(command):
     """(occurrences, total seconds) for sleeps in a command."""
     total = 0.0
@@ -140,6 +156,9 @@ def read_transcript(path):
     # milliseconds apart.
     events = []
     call_action = {}
+    call_commands = {}
+    jobs_by_id = {}
+    reconstructed_jobs = []
 
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -157,6 +176,28 @@ def read_transcript(path):
                 if entry.get("customType") == "jobkeeper":
                     wakes += 1
                     events.append(("wake", None))
+                    # Rebuild the job record when the sidecar has been pruned (RETENTION_DAYS = 14).
+                    details = entry.get("details") or {}
+                    states = details.get("states") if isinstance(details.get("states"), list) else None
+                    if states is None and details.get("id"):
+                        states = [details]
+                    if states is None:
+                        match = re.search(r"\[(job-\d+)\]\s+(exited|timed out|killed)", entry.get("content") or "")
+                        if match:
+                            states = [{
+                                "id": match.group(1),
+                                "state": "timeout" if match.group(2) == "timed out" else match.group(2),
+                            }]
+                    ended_at = timestamp_ms(entry.get("timestamp"))
+                    for state in states or []:
+                        record = jobs_by_id.get(state.get("id"))
+                        if record is None:
+                            continue
+                        record["state"] = state.get("state") or record.get("state")
+                        if "exitCode" in state:
+                            record["exitCode"] = state.get("exitCode")
+                        if ended_at is not None:
+                            record["endedAt"] = ended_at
                 continue
             if kind != "message":
                 continue
@@ -178,16 +219,37 @@ def read_transcript(path):
                         powershell_commands.append(args.get("command") or "")
                     elif name == "jobs":
                         jobs_actions[args.get("action") or "?"] += 1
+                    if name in ("bash", "powershell") and args.get("command"):
+                        call_commands[block.get("id")] = args.get("command")
                 events.append(("assistant", None))
             elif role == "toolResult":
                 tool_results += 1
                 if message.get("isError"):
                     tool_errors += 1
-                if message.get("toolName") != "jobs":
-                    continue
+                tool_name = message.get("toolName")
                 text = "".join(
                     block.get("text", "") for block in message.get("content") or [] if block.get("type") == "text"
                 )
+                if tool_name in ("bash", "powershell"):
+                    command = call_commands.get(message.get("toolCallId"))
+                    handoff = re.search(r"Running in background as (job-\d+)", text)
+                    if handoff and command is not None and handoff.group(1) not in jobs_by_id:
+                        started = timestamp_ms(entry.get("timestamp"))
+                        duration = message.get("durationMs")
+                        if started is not None and isinstance(duration, (int, float)):
+                            started -= int(duration)
+                        record = {
+                            "id": handoff.group(1),
+                            "command": command,
+                            "state": "running",
+                            "exitCode": None,
+                            "startedAt": started,
+                            "endedAt": None,
+                        }
+                        jobs_by_id[record["id"]] = record
+                        reconstructed_jobs.append(record)
+                if tool_name != "jobs":
+                    continue
                 events.append(("jobsResult", (call_action.get(message.get("toolCallId")), text)))
 
     return {
@@ -199,6 +261,7 @@ def read_transcript(path):
         "tool_results": tool_results,
         "tool_errors": tool_errors,
         "events": events,
+        "reconstructed_jobs": reconstructed_jobs,
     }
 
 
@@ -248,6 +311,14 @@ def summarize(transcript_path, label):
     transcript = read_transcript(transcript_path)
     store = jobkeeper_dir(transcript_path)
     records = read_jobs(store) if store else []
+    jobs_source = "sidecars"
+    if not records:
+        records = transcript.get("reconstructed_jobs") or []
+        if records:
+            # Sidecars are pruned after RETENTION_DAYS (14). The transcript still has every handoff
+            # pointer and every wake, which is enough to keep calibration and old-session trends
+            # working; commands are exact because they come from the toolCall arguments.
+            jobs_source = "transcript"
 
     # Sleep stats over the commands that actually became jobs. This is the baseline's definition
     # ("180/220 jobs contain sleep"), and it is the number that matters: a sleep that became a job
@@ -291,6 +362,7 @@ def summarize(transcript_path, label):
         "label": label,
         "transcript": transcript_path,
         "store": store,
+        "jobs_source": jobs_source,
         "bash_calls": len(transcript["bash_commands"]),
         "powershell_calls": len(transcript["powershell_commands"]),
         "read_calls": transcript["tool_calls"].get("read", 0),
@@ -360,7 +432,10 @@ def print_detail(row):
     print()
     print(f"--- {row['label']}")
     print(f"    transcript: {row['transcript']}")
-    print(f"    jobs store: {row['store'] or '(none found — jobkeeper may not have run)'}")
+    if row.get("jobs_source") == "transcript":
+        print(f"    jobs store: {row['store'] or '(absent)'} — sidecars pruned/missing; reconstructed {row['jobs']} job(s) from transcript")
+    else:
+        print(f"    jobs store: {row['store'] or '(none found — jobkeeper may not have run)'}")
     print(f"    tool calls: {row['tool_calls_total']}  " + "  ".join(f"{k}={v}" for k, v in row["tool_calls_by_name"].items()))
     print(f"    bash {row['bash_calls']}  powershell {row['powershell_calls']}  read {row['read_calls']}  jobs {row['jobs_calls']}")
     print(f"    jobs actions: {row['jobs_actions'] or 'none'}")
@@ -446,6 +521,8 @@ def calibration_report(row):
         ("timeouts", row["timeouts"], BASELINE["timeouts"]),
     ]
     print("--- calibration (this transcript should reproduce BASELINE exactly)")
+    if row.get("jobs_source") == "transcript":
+        print("    note: sidecars pruned/missing; job records reconstructed from transcript handoffs/wakes")
     drifted = 0
     for name, actual, expected in checks:
         agrees = actual == expected

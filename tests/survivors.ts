@@ -16,6 +16,7 @@
  */
 
 import {
+	SURVIVOR_PROBE_MARKER,
 	declaredPorts,
 	distinctiveTokens,
 	findSurvivors,
@@ -45,6 +46,21 @@ console.log("1. inert text is not a shell operator");
 	// Redirects are the other classic false positive: `2>&1` and `&>` contain `&` but detach nothing.
 	check("2>&1 is not a detach", !mayHaveDetached("echo hi 2>&1"), "echo hi 2>&1");
 	check("&> is not a detach", !mayHaveDetached("echo hi &> /dev/null"), "echo hi &> /dev/null");
+
+	// PowerShell's call operator starts a command; it does not detach one. Measured in job-6,
+	// session 01a27861 (2026-12-15): `& powershell.exe ...` got the background hint and a false
+	// survivor scan.
+	check(
+		"a leading PowerShell call operator is not a detach",
+		!mayHaveDetached('& powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process"'),
+		"& powershell.exe …",
+	);
+	check(
+		"a call operator after ; is not a detach",
+		!mayHaveDetached('$sw=[Diagnostics.Stopwatch]::StartNew(); & powershell.exe -Command "$x=Get-CimInstance Win32_Process"'),
+		"; & powershell.exe …",
+	);
+	check("a call operator after = is not a detach", !mayHaveDetached("$x = & powershell.exe -NoProfile -Command Get-Date"), "= & powershell.exe …");
 }
 
 console.log("\n2. the command's port is read off the command line");
@@ -106,6 +122,22 @@ console.log("\n3. survivor detection does not guess");
 	check("the matching server is a survivor", found.some((p) => p.pid === 111), JSON.stringify(found));
 	check("the same script on another port is not", !found.some((p) => p.pid === 222), JSON.stringify(found));
 	check("a process that predates the job is not", !found.some((p) => p.pid === 333), JSON.stringify(found));
+
+	// jobkeeper's own process-table probe runs a script sharing `Get-CimInstance Win32_Process`
+	// with many jobs. It must never come back as a survivor of the job whose scan spawned it.
+	const probeRows = [
+		{
+			pid: 444,
+			parentPid: 1,
+			createdAt: now - 500,
+			command: `powershell.exe -NoProfile -NonInteractive -Command "# ${SURVIVOR_PROBE_MARKER}\nGet-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,CommandLine | ConvertTo-Json -Compress"`,
+		},
+	];
+	const probeFound = findSurvivors(
+		{ command: "$x=Get-CimInstance Win32_Process -Property ProcessId,Name,ExecutablePath; Write-Host $x", startedAt: now - 5_000 },
+		probeRows,
+	);
+	check("jobkeeper's own process probe is not a survivor", probeFound.length === 0, JSON.stringify(probeFound));
 
 	// A live job's own pid is never a survivor of another job.
 	const excluded = findSurvivors(

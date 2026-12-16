@@ -36,6 +36,15 @@
 
 import { spawn } from "node:child_process";
 
+/**
+ * Written into the command line of the process-table probe `listProcesses` spawns, so its own
+ * process can never be matched as a survivor. Measured 2026-12-15 (job-6 in 01a27861): the probe
+ * ran the same `Get-CimInstance Win32_Process` script the job had just run, shared both tokens, and
+ * was reported back to the model as a leaked process — `jobs kill job-6 force=true` pointed at
+ * jobkeeper's own scanner.
+ */
+export const SURVIVOR_PROBE_MARKER = "pi-jobkeeper-process-scan";
+
 export interface ProcessSurvivor {
 	pid: number;
 	command: string;
@@ -258,10 +267,14 @@ export function detachesShape(command: string): boolean {
 	// Strip the redirect forms first, then `&&`; anything `&` left is a background operator.
 	const withoutRedirects = text.replace(/\d*>&\d*/g, " ").replace(/&>/g, " ");
 	const withoutAndAnd = withoutRedirects.replace(/&&/g, " ");
-	if (/(^|[\s;|&])&(\s|$)/.test(withoutAndAnd)) return true;
+	// A background operator follows a command, not a statement boundary: `cmd &` is a detach, but
+	// PowerShell's call operator (`& powershell.exe`, `$x = & cmd`, `...; & cmd`) has no command
+	// token before it. Treating that `&` as a detach cost a 1.1 s process-table scan and produced
+	// a false "this command detached a process" hint (job-6, 2026-12-15).
+	if (/[^\s;&|={}(][ \t]*&(?=\s|$)/.test(withoutAndAnd)) return true;
 	// `( … & )` and `$( … & )`: the operator is there, possibly without surrounding whitespace
 	// once quotes are involved.
-	return /&\s*\)/.test(withoutAndAnd);
+	return /[^\s;&|={}(][ \t]*&[ \t]*\)/.test(withoutAndAnd);
 }
 
 /** Every process on the machine, or an empty list when Windows cannot be asked. */
@@ -271,15 +284,18 @@ async function listProcesses(): Promise<SnapshotRow[]> {
 	// `ConvertTo-Json -Compress` keeps it to one parse instead of a table to scrape.
 	// Measured on this machine: 560 processes, ~1.1 s, ~220 KB.
 	const script = [
+		`# ${SURVIVOR_PROBE_MARKER}`,
 		"$ErrorActionPreference='Stop'",
 		"try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}",
 		"Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,CommandLine | ConvertTo-Json -Compress",
 	].join("\n");
+	let probePid: number | undefined;
 	const stdout = await new Promise<string>((resolve) => {
 		const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
 			windowsHide: true,
 			stdio: ["ignore", "pipe", "ignore"],
 		});
+		probePid = child.pid;
 		let out = "";
 		child.stdout?.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
 		child.once("error", () => resolve(""));
@@ -297,6 +313,7 @@ async function listProcesses(): Promise<SnapshotRow[]> {
 	for (const row of rows as Record<string, unknown>[]) {
 		const pid = Number(row.ProcessId);
 		if (!Number.isFinite(pid) || pid <= 0) continue;
+		if (pid === probePid) continue;
 		out.push({
 			pid,
 			parentPid: Number(row.ParentProcessId ?? 0) || 0,
@@ -386,6 +403,9 @@ export function findSurvivors(query: SurvivorQuery, rows: readonly SnapshotRow[]
 		if (skip.has(row.pid)) continue;
 		if (query.excludePids?.has(row.pid)) continue;
 		if (!row.command) continue;
+		// jobkeeper's own process-table probe describes itself with the same CIM cmdlet names a job
+		// may have used. The marker excludes every concurrent probe, not just this call's pid.
+		if (row.command.includes(SURVIVOR_PROBE_MARKER)) continue;
 		// A process created before the job cannot be its child. The slack covers clock skew between
 		// CIM's CreationDate and our Date.now(); re-parented grandchildren are still created after.
 		if (row.createdAt > 0 && row.createdAt < query.startedAt - 5_000) continue;

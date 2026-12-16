@@ -68,6 +68,13 @@ It must print `calibrated: the tool reproduces the recorded baseline.` and exit 
 first. This is the script's own regression test, and it is why the `BASELINE` block records the
 script's output rather than the proposal's hand count.
 
+Sidecar directories are pruned after 14 days (`RETENTION_DAYS` in `src/jobstore.ts`), so the
+baseline's own `~/.pi/agent/jobkeeper/<session-id>/` directory no longer exists. When no sidecars
+are found, `measure.py` reconstructs job records from the transcript's handoff pointers
+(`Running in background as job-N`) and jobkeeper wakes, and says so in its output. Commands come
+exactly from the `toolCall` arguments; durations are approximated from message timestamps instead
+of the sidecar's `startedAt`/`endedAt`. The calibration above still passes this way.
+
 ### Two places the hand-written proposal disagrees with the script
 
 Both are recorded because the proposal's numbers are the ones people quote from:
