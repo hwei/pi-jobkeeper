@@ -384,12 +384,16 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					// you" there would be a lie the model could act on — measured, 30 of 73 waits in
 					// session <session-id> were followed by a wake within 3 ms.
 					const pending = s.pendingWakeCount();
+					const survivors = s.survivorJobs().map((job) => ({ id: job.id, count: job.survivors?.length ?? 0 }));
 					const result: JobsResult = {
-						content: [{ type: "text", text: waitText(running, pending) }],
+						content: [{ type: "text", text: waitText(running, pending, survivors) }],
 						details: { action: "wait", id: "" },
-						// The one thing `wait` must do is stop the loop. Without this, pi would make another
-						// request with the wait text in context and the model would talk instead of stopping.
-						terminate: true,
+						// `terminate` is only honest when something is actually going to wake the model.
+						// Ending the turn with nothing in flight leaves the session idle with no reply —
+						// session 01a27e88 stopped exactly this way after job-17 had timed out and left an
+						// unmonitored survivor. With nothing to wait for, let the model see the result and
+						// respond instead of silently cutting the turn off.
+						terminate: waitTerminates(running.length, pending),
 					};
 					return result;
 				}
@@ -486,6 +490,15 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 }
 
 /**
+ * `jobs wait` may only end the turn when a wake is guaranteed to bring the model back: a running
+ * job, or a completion already on its way. With neither, `terminate: true` ends the run without a
+ * reply and the session sits idle until the user speaks — the silent stop on session 01a27e88.
+ */
+export function waitTerminates(runningCount: number, pendingWakes: number): boolean {
+	return runningCount > 0 || pendingWakes > 0;
+}
+
+/**
  * What `jobs wait` says.
  *
  * It has to do two jobs at once. It must be a *complete* answer so the model does not follow it
@@ -493,7 +506,11 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
  * anything — nothing was awaited. Saying "nothing will wake you except the user" when nothing is
  * running is not pedantry: otherwise the model believes it is waiting and burns a turn discovering it is not.
  */
-export function waitText(running: readonly { id: string; command: string }[], pendingWakes = 0): string {
+export function waitText(
+	running: readonly { id: string; command: string }[],
+	pendingWakes = 0,
+	survivors: readonly { id: string; count: number }[] = [],
+): string {
 	if (running.length === 0) {
 		if (pendingWakes > 0) {
 			return [
@@ -501,10 +518,17 @@ export function waitText(running: readonly { id: string; command: string }[], pe
 				"Do not sleep or poll. This turn ends here.",
 			].join("\n");
 		}
-		return [
-			"No running jobs; nothing will wake you except the user.",
-			"Do not sleep or poll. Reply, or end the turn.",
-		].join("\n");
+		const lines = ["No running jobs; nothing will wake you except the user."];
+		if (survivors.length > 0) {
+			const names = survivors.map((job) => `${job.id} (${job.count} survivor${job.count === 1 ? "" : "s"})`).join(", ");
+			const kills = survivors.map((job) => `\`jobs kill ${job.id} force=true\``).join(", ");
+			lines.push(
+				`Still alive but untracked: ${names} — jobkeeper cannot report when they end.`,
+				`Stop them with ${kills}, or check them yourself.`,
+			);
+		}
+		lines.push("Do not sleep or poll. Reply, or end the turn.");
+		return lines.join("\n");
 	}
 	const list = running
 		.map((job) => `- ${job.id} (${job.command.replace(/\s+/g, " ").slice(0, 70)})`)

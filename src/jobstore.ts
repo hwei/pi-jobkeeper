@@ -738,6 +738,18 @@ export class JobStore {
 	}
 
 	/**
+	 * Finished jobs whose recorded survivor processes may still be alive.
+	 *
+	 * These are not tracked children, so no completion wake will ever arrive for them. `jobs wait`
+	 * must still mention them: on session 01a27e88, job-17 timed out leaving a detached curl alive,
+	 * and `wait` answered "No running jobs; nothing will wake you except the user" without saying
+	 * there was still an unmonitored process the model had just been shown.
+	 */
+	survivorJobs(): JobRecord[] {
+		return [...this.jobs.values()].filter((job) => (job.survivors?.length ?? 0) > 0);
+	}
+
+	/**
 	 * Completions that are about to arrive on their own: held by the coalesce window, or already
 	 * handed to pi and waiting for the end of this turn's tool calls.
 	 *

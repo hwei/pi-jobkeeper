@@ -14,7 +14,7 @@
 
 import { createJobkeeperOperations } from "../src/operations.ts";
 import { JobStore, WAKE_COALESCE_MS, DEFAULT_LIST_LIMIT } from "../src/jobstore.ts";
-import { waitText } from "../src/index.ts";
+import { waitTerminates, waitText } from "../src/index.ts";
 import { applyTimeoutPolicyToCall, resolveTimeoutPolicy } from "../src/timeout.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,6 +48,49 @@ console.log("\n6. jobs wait ends the turn without blocking");
 	const pending = waitText([], 1);
 	check("a held completion is announced, not denied", /wake is on its way/.test(pending), pending);
 	check("a held completion is not counted as running", !/No running jobs/.test(pending), pending);
+
+	// Session 01a27e88: job-17 timed out and left a detached curl alive, so no job was running.
+	// `wait` said only "nothing will wake you" and still set terminate: true; the turn ended with
+	// no reply and no wake ever arrived. The survivor has to be named, and with nothing coming the
+	// turn must not be terminated so the model can answer or act on it.
+	const withSurvivor = waitText([], 0, [{ id: "job-17", count: 2 }]);
+	check("a live survivor is not hidden", /job-17 \(2 survivors\)/.test(withSurvivor), withSurvivor);
+	check("the survivor is called untracked", /untracked/.test(withSurvivor) && /cannot report when they end/.test(withSurvivor), withSurvivor);
+	check("the survivor has an actionable kill", /jobs kill job-17 force=true/.test(withSurvivor), withSurvivor);
+	check("even then it does not claim a wake is coming", /nothing will wake you except the user/i.test(withSurvivor), withSurvivor);
+	// Only terminate when a wake is actually guaranteed to bring the model back.
+	check("wait terminates with a running job", waitTerminates(1, 0));
+	check("wait terminates with a held wake", waitTerminates(0, 1));
+	check("wait does not terminate with nothing in flight", !waitTerminates(0, 0));
+}
+
+console.log("\n6b. survivorJobs surfaces finished jobs that left processes behind");
+{
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const session = "survivorswait";
+	mkdirSync(join(root, session), { recursive: true });
+	writeFileSync(
+		join(root, session, "job-17.json"),
+		JSON.stringify({
+			id: "job-17",
+			command: "nohup curl -o file &",
+			cwd: process.cwd(),
+			startedAt: Date.now() - 20_000,
+			endedAt: Date.now() - 1_000,
+			state: "timeout",
+			exitCode: null,
+			delivered: true,
+			lines: 1,
+			survivors: [{ pid: 28360, command: "curl.exe -o file" }],
+		}),
+	);
+	writeFileSync(join(root, session, "job-17.log"), "started\n");
+	const store = new JobStore({ sessionId: () => session, wake: () => true, log: () => {} }, root);
+	store.reconcile();
+	const jobs = store.survivorJobs();
+	check("the timed-out job with a survivor is listed", jobs.length === 1 && jobs[0].id === "job-17", JSON.stringify(jobs.map((j) => j.id)));
+	check("a running-free store still has no running jobs", store.running().length === 0);
+	rmSync(root, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------- 7. wake coalescing
