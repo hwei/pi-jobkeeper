@@ -12,7 +12,14 @@
 
 import { detectPureWait, pureWaitRefusal } from "../src/waitguard.ts";
 import { createJobkeeperOperations, handoffText, shellReadablePath } from "../src/operations.ts";
-import { JobStore, MAX_LOG_BYTES, WAKE_COALESCE_MS } from "../src/jobstore.ts";
+import {
+	JobStore,
+	MAX_LOG_BYTES,
+	MAX_TAIL_CHARS,
+	MAX_WAKE_BYTES,
+	MAX_WAKE_CHARS,
+	WAKE_COALESCE_MS,
+} from "../src/jobstore.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -475,6 +482,63 @@ console.log("\n4h. session directories are pruned by age, never the current one"
 	check("a recent session survives", existsSync(join(root, "recent")));
 	check("the current session survives however old it looks", existsSync(join(root, "current")));
 	check("the old ones are gone", !existsSync(join(root, "ancient")) && !existsSync(join(root, "stale")));
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4i. a giant single-line output is bounded
+
+console.log("\n4i. a giant single-line output cannot blow up the injected wake");
+{
+	// Session 01a297ad: `grep ... tools | head -20` matched a 23.6 MB minified JSON file with zero
+	// newlines. The job log reached ~4 MiB, and jobkeeper injected the whole 4,234,157-character last
+	// output as one `custom_message`; the next request failed with `prompt_too_long`
+	// (100001 > 100000 tokens) and the session stuck. Bounding line count never bounded this line.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const woke: string[] = [];
+	const store = new JobStore(
+		{
+			sessionId: () => "giantline",
+			wake: (_records, text) => {
+				woke.push(text);
+				return true;
+			},
+			log: () => {},
+		},
+		root,
+	);
+	const ops = createJobkeeperOperations({ store, graceMs: 200 } as never);
+	await ops.exec("sleep 2", process.cwd(), { onData: () => {} });
+	const append = (store as unknown as { appendLog: (id: string, text: string) => void }).appendLog.bind(store);
+	const giant = `{"blob":"${"z".repeat(1_500_000)}"}`; // >1 MB, no newline at all
+	append("job-1", giant);
+	const logBytes = statSync(store.logPath("job-1")).size;
+	check("a >1 MB single-line output stays within the log budget", logBytes <= MAX_LOG_BYTES + 512, `size=${logBytes}`);
+
+	await store.kill("job-1");
+	store.flushWakes();
+	check("the completion wake was delivered once", woke.length === 1, `got ${woke.length}`);
+	const text = woke[0] ?? "";
+	check("the injected wake is bounded in characters", text.length <= MAX_WAKE_CHARS, `length=${text.length}`);
+	check(
+		"the injected wake is bounded in UTF-8 bytes",
+		Buffer.byteLength(text, "utf8") <= MAX_WAKE_BYTES,
+		`bytes=${Buffer.byteLength(text, "utf8")}`,
+	);
+	check("the injected wake has no giant line", !text.includes("z".repeat(10_000)), `length=${text.length}`);
+	check("the injected wake says the line was truncated", /chars omitted|truncated/.test(text), text.slice(0, 300));
+	check("the bounded last output is still present", text.includes("last output:"), text.slice(0, 300));
+
+	const tailJoined = store.tail("job-1", 40).join("\n");
+	check("jobs log tail is bounded in characters", tailJoined.length <= MAX_TAIL_CHARS, `length=${tailJoined.length}`);
+	check("jobs log tail has no giant line", !tailJoined.includes("z".repeat(10_000)), `length=${tailJoined.length}`);
+
+	// After a reload only the file is available: the backward reader must not load and return the
+	// whole no-newline file just because it never finds enough line breaks.
+	const reloaded = new JobStore({ sessionId: () => "giantline", wake: () => true, log: () => {} }, root);
+	reloaded.reconcile();
+	const fileTail = reloaded.tail("job-1", 40).join("\n");
+	check("a file-only tail is bounded in characters", fileTail.length <= MAX_TAIL_CHARS, `length=${fileTail.length}`);
+	check("a file-only tail has no giant line", !fileTail.includes("z".repeat(10_000)), `length=${fileTail.length}`);
 	rmSync(root, { recursive: true, force: true });
 }
 

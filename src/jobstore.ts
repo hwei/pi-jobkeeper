@@ -202,6 +202,89 @@ export const MAX_LOG_BYTES = 4 * 1024 * 1024;
 const MAX_LINES = 2_000;
 
 /**
+ * Hard bounds on anything kept in memory or injected into the transcript.
+ *
+ * A job that grepped a 23.6 MB minified JSON file produced a single 4,234,157-character line with
+ * no newline at all. The wake injected that line verbatim as a `custom_message`, the next model
+ * request was rejected with `prompt_too_long` (100001 > 100000 tokens), and the session was stuck.
+ * Line count alone (`MAX_LINES`) never bounded a line that had no line breaks, so the ring, the
+ * pending fragment, `jobs log`, and the wake itself all need a character budget too.
+ */
+export const MAX_LINE_CHARS = 1_000;
+/** Total characters returned by `tail` and shown as `last output:` in a wake. */
+export const MAX_TAIL_CHARS = 8_000;
+/** One injected jobkeeper message, across all jobs it names. */
+export const MAX_WAKE_CHARS = 8_000;
+export const MAX_WAKE_BYTES = 16 * 1024;
+
+/**
+ * Bound one displayed line by characters, keeping its head and tail so both the start and the
+ * newest end of a giant single-line output remain visible. The marker states how much was dropped.
+ */
+export function boundLine(line: string, maxChars: number = MAX_LINE_CHARS): string {
+	if (line.length <= maxChars) return line;
+	if (maxChars <= 16) return line.slice(0, Math.max(0, maxChars));
+	let keep = Math.max(0, maxChars - 32);
+	for (let i = 0; i < 4; i++) {
+		const marker = ` … [${line.length - keep} chars omitted] … `;
+		if (keep + marker.length <= maxChars) break;
+		keep = maxChars - marker.length;
+	}
+	keep = Math.max(0, Math.min(keep, maxChars));
+	const headLen = Math.ceil(keep * 0.6);
+	const tailLen = Math.max(0, keep - headLen);
+	const omitted = Math.max(0, line.length - headLen - tailLen);
+	const marker = ` … [${omitted} chars omitted] … `;
+	const result = line.slice(0, headLen) + marker + (tailLen > 0 ? line.slice(-tailLen) : "");
+	return result.length <= maxChars ? result : result.slice(0, maxChars);
+}
+
+/** Keep the newest lines that fit in a total character budget, bounding each line first. */
+function fitTail(lines: readonly string[], maxChars: number = MAX_TAIL_CHARS): string[] {
+	if (lines.length === 0) return [];
+	const out: string[] = [];
+	let total = 0;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const bounded = boundLine(lines[i]!, MAX_LINE_CHARS);
+		const cost = bounded.length + (out.length > 0 ? 1 : 0);
+		if (total + cost > maxChars) {
+			if (out.length === 0) return [boundLine(bounded, maxChars)];
+			break;
+		}
+		out.push(bounded);
+		total += cost;
+	}
+	return out.reverse();
+}
+
+/** Clamp arbitrary text by both characters and UTF-8 bytes, appending a note when cut. */
+export function clampText(text: string, maxChars: number, maxBytes: number): string {
+	if (text.length <= maxChars && Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const note = "\n… [jobkeeper wake truncated to stay within the context budget; read the job log for the rest]";
+	const noteBytes = Buffer.byteLength(note, "utf8");
+	const charBudget = Math.max(0, maxChars - note.length);
+	const byteBudget = Math.max(0, maxBytes - noteBytes);
+	let out = "";
+	let bytes = 0;
+	for (const ch of text) {
+		if (out.length + ch.length > charBudget) break;
+		const size = Buffer.byteLength(ch, "utf8");
+		if (bytes + size > byteBudget) break;
+		out += ch;
+		bytes += size;
+	}
+	const result = out + note;
+	return result.length <= maxChars && Buffer.byteLength(result, "utf8") <= maxBytes
+		? result
+		: result.slice(0, Math.max(0, maxChars));
+}
+
+/** One completion/reconcile message must never be able to blow up the model context. */
+export function clampWakeText(text: string): string {
+	return clampText(text, MAX_WAKE_CHARS, MAX_WAKE_BYTES);
+}
+
+/**
  * How long finished jobs are held so a burst becomes one wake.
  *
  * Long enough to catch the common `build && push && screencap` triple (measured gaps of a few
@@ -223,6 +306,8 @@ export class JobStore {
 	private readonly logBytes = new Map<string, number>();
 	/** The trailing partial line of each log, so the ring holds complete lines only. */
 	private readonly pending = new Map<string, string>();
+	/** Characters dropped from the front of the partial line because it grew without a newline. */
+	private readonly pendingOmitted = new Map<string, number>();
 	/** Per-job timeout timers, cleared when the job ends. */
 	private readonly timeouts = new Map<string, NodeJS.Timeout>();
 	/** Finished jobs whose wake has not been delivered yet, so a burst becomes one message. */
@@ -291,6 +376,7 @@ export class JobStore {
 		this.children.set(id, input.child);
 		this.lines.set(id, []);
 		this.pending.set(id, "");
+		this.pendingOmitted.set(id, 0);
 		// Create the log now, empty. The pointer we are about to return names this path, and a model
 		// that reads it immediately must not get ENOENT: measured in RPC mode, the model did exactly
 		// that and saw `cat: ...: No such file or directory` before the command produced any output.
@@ -351,8 +437,21 @@ export class JobStore {
 	 */
 	private snapshot(id: string): string[] {
 		const ring = this.lines.get(id) ?? [];
-		const fragment = this.pending.get(id) ?? "";
+		const fragment = this.pendingDisplay(id);
 		return fragment.length > 0 ? [...ring, fragment] : [...ring];
+	}
+
+	/**
+	 * The trailing partial line, bounded by characters. A writer that never emits a newline used to
+	 * grow `pending` to the whole 4 MB JSON row; it is now capped to the newest `MAX_LINE_CHARS`.
+	 */
+	private pendingDisplay(id: string): string {
+		const raw = this.pending.get(id) ?? "";
+		const omitted = this.pendingOmitted.get(id) ?? 0;
+		if (omitted <= 0) return raw;
+		const prefix = ` … [${omitted} earlier chars omitted] … `;
+		const room = Math.max(0, MAX_LINE_CHARS - prefix.length);
+		return prefix + raw.slice(-room);
 	}
 
 	/** Append to the job's log, and keep the last lines in memory for a later pointer. */
@@ -391,15 +490,41 @@ export class JobStore {
 
 		// Split on newlines but keep the trailing fragment: a chunk boundary is not a line boundary,
 		// and a progress log written one character at a time was previously stored as one line per
-		// character.
-		const combined = `${this.pending.get(id) ?? ""}${text}`;
+		// character. Every stored line is bounded by characters — a single-line 4 MB JSON output has
+		// no newline to split on, so `MAX_LINES` alone never bounded it.
+		const existingRaw = this.pending.get(id) ?? "";
+		const existingOmitted = this.pendingOmitted.get(id) ?? 0;
+		const combined = `${existingRaw}${text}`;
 		const parts = combined.split("\n");
-		this.pending.set(id, parts.pop() ?? "");
+		const trailing = parts.pop() ?? "";
+		const hadNewline = parts.length > 0;
 		const kept = this.lines.get(id) ?? [];
-		for (const line of parts) if (line.length > 0) kept.push(line);
+		for (let i = 0; i < parts.length; i++) {
+			const line = parts[i]!;
+			if (line.length === 0) continue;
+			const omitted = i === 0 ? existingOmitted : 0;
+			if (omitted > 0) {
+				const prefix = ` … [${omitted} earlier chars omitted] … `;
+				const room = Math.max(0, MAX_LINE_CHARS - prefix.length);
+				kept.push(prefix + line.slice(-room));
+			} else {
+				kept.push(boundLine(line, MAX_LINE_CHARS));
+			}
+		}
 		if (kept.length > MAX_LINES) kept.splice(0, kept.length - MAX_LINES);
 		this.lines.set(id, kept);
 		record.lines = kept.length;
+
+		// Bound the trailing partial line too: output with no newline must not accumulate unbounded.
+		let raw = trailing;
+		let omitted = hadNewline ? 0 : existingOmitted;
+		if (raw.length > MAX_LINE_CHARS) {
+			const drop = raw.length - MAX_LINE_CHARS;
+			raw = raw.slice(drop);
+			omitted += drop;
+		}
+		this.pending.set(id, raw);
+		this.pendingOmitted.set(id, omitted);
 	}
 
 	/** Mark a job terminal and wake the model exactly once. */
@@ -548,13 +673,15 @@ export class JobStore {
 		const closing = needsWork.length
 			? `Look at ${needsWork.map((record) => record.id).join(", ")} before replying. Nothing else here needs a response.`
 			: `No reply needed — nothing here changes what you were doing. Do not summarise this wake.`;
-		return [
-			`${records.length} jobs finished:`,
-			header,
-			...(detail ? [detail] : []),
-			...(paths ? [paths] : []),
-			closing,
-		].join("\n");
+		return clampWakeText(
+			[
+				`${records.length} jobs finished:`,
+				header,
+				...(detail ? [detail] : []),
+				...(paths ? [paths] : []),
+				closing,
+			].join("\n"),
+		);
 	}
 
 	private singleWakeText(record: JobRecord): string {
@@ -562,12 +689,14 @@ export class JobStore {
 		const closing = this.needsWork(record)
 			? `Look at ${record.id} before replying. Nothing else here needs a response.`
 			: "No reply needed — nothing here changes what you were doing. Do not summarise this wake.";
-		return [
-			`[${record.id}] ${this.stateLine(record)}`,
-			`command: ${record.command.replace(/\s+/g, " ").slice(0, 160)}`,
-			...(body ? [body] : [`log: ${shellReadablePath(this.logPath(record.id))}`]),
-			closing,
-		].join("\n");
+		return clampWakeText(
+			[
+				`[${record.id}] ${this.stateLine(record)}`,
+				`command: ${record.command.replace(/\s+/g, " ").slice(0, 160)}`,
+				...(body ? [body] : [`log: ${shellReadablePath(this.logPath(record.id))}`]),
+				closing,
+			].join("\n"),
+		);
 	}
 
 	/**
@@ -785,7 +914,7 @@ export class JobStore {
 		// preferring the ring costs nothing; after a reload the ring is empty and the file answers.
 		const ring = this.lines.get(id) ?? [];
 		if (ring.length > 0 || (this.pending.get(id) ?? "").length > 0) {
-			return this.snapshot(id).slice(-wanted);
+			return fitTail(this.snapshot(id).slice(-wanted), MAX_TAIL_CHARS);
 		}
 		try {
 			const path = this.logPath(id);
@@ -800,12 +929,22 @@ export class JobStore {
 					const buffer = Buffer.allocUnsafe(end - start);
 					readSync(handle, buffer, 0, buffer.length, start);
 					text = buffer.toString("utf8") + text;
-					// A newline inside the window means we have at least `wanted` line breaks.
-					if (text.split(/\r?\n/).length - 1 >= wanted + 1 || start === 0) break;
+					// A newline inside the window means we have at least `wanted` line breaks. Stop on a
+					// character cap too: a file consisting of one 4 MB line never has a newline, and the old
+					// loop read it all the way back to offset 0 just to return that one giant line.
+					if (
+						text.split(/\r?\n/).length - 1 >= wanted + 1 ||
+						start === 0 ||
+						text.length >= MAX_TAIL_CHARS * 2
+					)
+						break;
 					end = start;
 				}
-				const lines = text.split(/\r?\n/).map((line) => line.replace(/\r$/, "")).filter((line) => line.length > 0);
-				return lines.slice(-wanted);
+				const lines = text
+					.split(/\r?\n/)
+					.map((line) => boundLine(line.replace(/\r$/, ""), MAX_LINE_CHARS))
+					.filter((line) => line.length > 0);
+				return fitTail(lines.slice(-wanted), MAX_TAIL_CHARS);
 			} finally {
 				closeSync(handle);
 			}
@@ -932,8 +1071,10 @@ export class JobStore {
 						if (
 							this.deps.wake(
 								[record],
-								`[${record.id}] was running when the session reloaded; it is no longer supervised.\n` +
-									`log: ${shellReadablePath(this.logPath(record.id))}\nCheck the log with \`jobs log ${record.id}\` before replying.`,
+								clampWakeText(
+									`[${record.id}] was running when the session reloaded; it is no longer supervised.\n` +
+										`log: ${shellReadablePath(this.logPath(record.id))}\nCheck the log with \`jobs log ${record.id}\` before replying.`,
+								),
 							)
 						)
 							this.wakesInFlight++;
@@ -948,8 +1089,10 @@ export class JobStore {
 					if (
 						this.deps.wake(
 							[record],
-							`[${record.id}] finished before the last reload and its wake was never delivered.\n` +
-								`log: ${shellReadablePath(this.logPath(record.id))}\nCheck it with \`jobs log ${record.id}\` before replying.`,
+							clampWakeText(
+								`[${record.id}] finished before the last reload and its wake was never delivered.\n` +
+									`log: ${shellReadablePath(this.logPath(record.id))}\nCheck it with \`jobs log ${record.id}\` before replying.`,
+							),
 						)
 					)
 						this.wakesInFlight++;

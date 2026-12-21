@@ -13,7 +13,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { JobStore, describeDuration, describeSurvivors, RETENTION_DAYS, type JobRecord } from "./jobstore.ts";
+import {
+	JobStore,
+	clampWakeText,
+	describeDuration,
+	describeSurvivors,
+	RETENTION_DAYS,
+	type JobRecord,
+} from "./jobstore.ts";
 import {
 	bashSpawner,
 	createJobkeeperOperations,
@@ -102,7 +109,8 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 		pi.sendMessage(
 			{
 				customType: "jobkeeper",
-				content: text,
+				// Last line of defence: no single injected message may blow the session context.
+				content: clampWakeText(text),
 				display: true,
 				details: {
 					ids: records.map((record) => record.id),
