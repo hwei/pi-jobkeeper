@@ -19,7 +19,15 @@ import {
 	MAX_WAKE_BYTES,
 	MAX_WAKE_CHARS,
 	WAKE_COALESCE_MS,
+	type JobRecord,
 } from "../src/jobstore.ts";
+import {
+	JobStatusReporter,
+	formatJobStatusClear,
+	formatJobStatusNamespaceClear,
+	formatJobStatusRecord,
+	jobStatusId,
+} from "../src/status.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -539,6 +547,88 @@ console.log("\n4i. a giant single-line output cannot blow up the injected wake")
 	const fileTail = reloaded.tail("job-1", 40).join("\n");
 	check("a file-only tail is bounded in characters", fileTail.length <= MAX_TAIL_CHARS, `length=${fileTail.length}`);
 	check("a file-only tail has no giant line", !fileTail.includes("z".repeat(10_000)), `length=${fileTail.length}`);
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 4j. pending jobs report OSC 7501 child records
+
+console.log("\n4j. pending jobs emit OSC 7501 child records herdr-core can wait on");
+{
+	const record: JobRecord = {
+		id: "job-7",
+		command: "sleep 100 && echo hi",
+		cwd: process.cwd(),
+		startedAt: Date.now(),
+		state: "running",
+		exitCode: null,
+		delivered: false,
+		lines: 0,
+	};
+	check("status id uses the jobkeeper namespace", jobStatusId("job-7") === "jobkeeper/job-7");
+	const working = formatJobStatusRecord(record);
+	check(
+		"working record carries id, state and app",
+		working.startsWith("\x1b]7501;") &&
+			working.includes("id=jobkeeper/job-7") &&
+			working.includes("state=working") &&
+			working.includes("app=pi"),
+		working,
+	);
+	const msgField = working.match(/(?:^|:)msg=([^:\x1b]+)/)?.[1];
+	const decoded = msgField ? Buffer.from(msgField, "base64").toString("utf8") : "";
+	check("working message is base64 and readable", decoded.includes("job-7 running"), decoded);
+	check(
+		"clear names the child record",
+		formatJobStatusClear("job-7") === "\x1b]7501;state=clear:id=jobkeeper/job-7\x1b\\",
+		formatJobStatusClear("job-7"),
+	);
+	check(
+		"namespace clear removes the jobkeeper group",
+		formatJobStatusNamespaceClear() === "\x1b]7501;state=clear:id=jobkeeper\x1b\\",
+		formatJobStatusNamespaceClear(),
+	);
+
+	const out: string[] = [];
+	const reporter = new JobStatusReporter({ write: (text) => out.push(text) });
+	reporter.working(record);
+	const finished: JobRecord = { ...record, state: "exited", exitCode: 0, endedAt: Date.now() };
+	reporter.wakePending([finished]);
+	check("wake pending keeps the record working", out.length === 2 && out[1]!.includes("state=working"), out[1]);
+	reporter.wakeLanded(["job-7"]);
+	check(
+		"wake landed clears the record once",
+		out.length === 3 && out[2] === formatJobStatusClear("job-7"),
+		out[2],
+	);
+	reporter.wakeLanded(["job-7"]);
+	check("a second clear is a no-op", out.length === 3);
+	reporter.working(record);
+	reporter.resetNamespace();
+	check(
+		"reset clears the whole namespace",
+		out.at(-1) === formatJobStatusNamespaceClear(),
+		out.at(-1),
+	);
+	const disabled = new JobStatusReporter();
+	disabled.working(record);
+	check("disabled reporter is silent", !disabled.enabled);
+
+	// The store callback fires when a command becomes a job, which is when the working record is due.
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const started: string[] = [];
+	const store = new JobStore(
+		{
+			sessionId: () => "status",
+			wake: () => true,
+			log: () => {},
+			onJobStarted: (job) => started.push(job.id),
+		},
+		root,
+	);
+	const ops = createJobkeeperOperations({ store, graceMs: 200 } as never);
+	await ops.exec("sleep 2", process.cwd(), { onData: () => {} });
+	check("onJobStarted fires at the handoff", started.length === 1 && started[0] === "job-1", JSON.stringify(started));
+	await store.kill("job-1");
 	rmSync(root, { recursive: true, force: true });
 }
 

@@ -21,6 +21,7 @@ import {
 	RETENTION_DAYS,
 	type JobRecord,
 } from "./jobstore.ts";
+import { JobStatusReporter } from "./status.ts";
 import {
 	bashSpawner,
 	createJobkeeperOperations,
@@ -68,6 +69,13 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	let sessionId = "session";
 	let ctxRef: ExtensionContext | undefined;
 	let shutDown = false;
+	const status = new JobStatusReporter(
+		process.stdout.isTTY && process.env.PI_PROGRAM_STATUS !== "0"
+			? { write: (text) => process.stdout.write(text) }
+			: undefined,
+	);
+	/** Job ids whose completion wake is in flight; paired with `message_start` in FIFO order. */
+	const wakeIdsInFlight: string[][] = [];
 
 	const log = (message: string) => {
 		if (shutDown) return;
@@ -87,6 +95,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 				sessionId: () => sessionId,
 				wake: (records, text) => deliver(records, text),
 				log,
+				onJobStarted: (record) => status.working(record),
 			},
 			overrides.root,
 		);
@@ -106,19 +115,29 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	 */
 	const deliver = (records: readonly JobRecord[], text: string): boolean => {
 		if (shutDown || !ctxRef) return false;
-		pi.sendMessage(
-			{
-				customType: "jobkeeper",
-				// Last line of defence: no single injected message may blow the session context.
-				content: clampWakeText(text),
-				display: true,
-				details: {
-					ids: records.map((record) => record.id),
-					states: records.map((record) => ({ id: record.id, state: record.state, exitCode: record.exitCode })),
+		// Keep a working child record until this message actually lands: the turn may be settled
+		// while the completion is queued, and herdr-core would otherwise see only the root `done`.
+		status.wakePending(records);
+		const ids = records.map((record) => record.id);
+		wakeIdsInFlight.push(ids);
+		try {
+			pi.sendMessage(
+				{
+					customType: "jobkeeper",
+					// Last line of defence: no single injected message may blow the session context.
+					content: clampWakeText(text),
+					display: true,
+					details: {
+						ids: records.map((record) => record.id),
+						states: records.map((record) => ({ id: record.id, state: record.state, exitCode: record.exitCode })),
+					},
 				},
-			},
-			{ triggerTurn: true, deliverAs: "steer" },
-		);
+				{ triggerTurn: true, deliverAs: "steer" },
+			);
+		} catch (error) {
+			wakeIdsInFlight.pop();
+			throw error;
+		}
 		return true;
 	};
 
@@ -133,7 +152,11 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	 * arrived minutes ago.
 	 */
 	const onMessageStart = (event: { message: { role?: string; customType?: string } }) => {
-		if (event.message?.role === "custom" && event.message.customType === "jobkeeper") store?.markWakeLanded();
+		if (event.message?.role === "custom" && event.message.customType === "jobkeeper") {
+			store?.markWakeLanded();
+			const landed = wakeIdsInFlight.shift();
+			if (landed) status.wakeLanded(landed);
+		}
 	};
 	pi.on("message_start", onMessageStart);
 
@@ -180,6 +203,8 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			return;
 		}
 
+		// A reload can leave child records from the previous extension instance in herdr-core.
+		status.resetNamespace();
 		const s = ensureStore(ctx);
 		s.reconcile();
 		// Measured on this machine: 150 MB of logs over 52 sessions, never pruned. Runs after
@@ -493,6 +518,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			await s.shutdown();
 			s.clearFiles();
 		}
+		status.clearAll();
 		shutDown = true;
 	});
 }

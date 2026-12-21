@@ -141,6 +141,8 @@ export interface StoreDeps {
 	sessionId(): string;
 	/** Kill every job still running. Called on session shutdown. */
 	log?(message: string): void;
+	/** A command became a background job (after the grace handoff). */
+	onJobStarted?(record: JobRecord): void;
 	/** Workspace-wide forward declaration comment for the test seam. */
 }
 
@@ -390,6 +392,7 @@ export class JobStore {
 		// command that diagnoses itself and *then* hangs puts that diagnosis in exactly this window.
 		if (input.initialOutput) this.appendLog(id, input.initialOutput);
 		this.persist(record);
+		this.deps.onJobStarted?.(record);
 
 		const capture = (chunk: Buffer) => {
 			input.onData?.(chunk);
