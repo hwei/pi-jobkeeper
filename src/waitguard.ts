@@ -134,7 +134,7 @@ export function pureWaitRefusal(wait: PureWait, running: readonly { id: string; 
 	const which = running.length === 1 ? "a job is" : "jobs are";
 	return [
 		`Not run: \`sleep ${wait.seconds}\` is only a wait, and ${which} already running: ${list}.`,
-		`To wait, call \`jobs\` with \`action: "wait"\`. It returns at once and the job's completion wakes you.`,
+		`To wait, call \`jobs\` with \`action: "wait"\`. It waits cleanly and returns as soon as a job finishes or a new message arrives.`,
 		`A blocked tool call cannot make that arrive sooner; it holds that message and your own next step behind it.`,
 	].join("\n");
 }

@@ -75,7 +75,7 @@ console.log("1. pure-wait detection");
 	// wording said "end your turn" three different ways and the measured session still slept 346
 	// times; an instruction naming `jobs wait` is what a model can act on.
 	check("refusal points at `jobs wait`", /jobs.*action.*wait/i.test(text), text);
-	check("refusal says the job's completion wakes you", /wake/i.test(text), text);
+	check("refusal explains `jobs wait` returns on completion or new message", /returns as soon as a job finishes or a new message arrives/i.test(text), text);
 }
 
 // ---------------------------------------------------------------- 2. grace window

@@ -48,12 +48,24 @@ export interface JobkeeperOverrides {
 	root?: string;
 }
 
-/** One result shape for the `jobs` tool, so both branches typecheck as one type. */
+/** One result shape for the `jobs` tool, so all branches typecheck as one type. */
 interface JobsResult {
 	content: { type: "text"; text: string }[];
 	details: { action: "list" | "log" | "kill" | "wait"; id: string };
-	/** `wait` only: end the run instead of inviting another assistant message. */
-	terminate?: boolean;
+}
+
+export type WaitOutcomeReason = "job" | "wake_in_flight" | "idle" | "input" | "aborted" | "timeout";
+
+export interface WaitOutcome {
+	reason: WaitOutcomeReason;
+	text: string;
+	ids?: string[];
+}
+
+export interface WaitForJobsOptions {
+	timeoutMs?: number;
+	pollMs?: number;
+	progressMs?: number;
 }
 
 /** Modes that stay alive after a run. Print and JSON do not: the process ends with the prompt, so
@@ -76,6 +88,23 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	);
 	/** Job ids whose completion wake is in flight; paired with `message_start` in FIFO order. */
 	const wakeIdsInFlight: string[][] = [];
+	/** Active `jobs wait` listeners woken immediately when external `input` arrives. */
+	const inputWaiters = new Set<() => void>();
+	/** Sorted running-job ids already reminded once via `agent_before_settle` (prevents loops). */
+	let remindedRunningKey: string | undefined;
+
+	const subscribeInput = (listener: () => void): (() => void) => {
+		inputWaiters.add(listener);
+		return () => {
+			inputWaiters.delete(listener);
+		};
+	};
+
+	const notifyInputWaiters = () => {
+		const listeners = [...inputWaiters];
+		inputWaiters.clear();
+		for (const listener of listeners) listener();
+	};
 
 	const log = (message: string) => {
 		if (shutDown) return;
@@ -95,7 +124,13 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 				sessionId: () => sessionId,
 				wake: (records, text) => deliver(records, text),
 				log,
-				onJobStarted: (record) => status.working(record),
+				onJobStarted: (record) => {
+					remindedRunningKey = undefined;
+					status.working(record);
+				},
+				onWakeClaimed: (records) => {
+					status.wakeLanded(records.map((record) => record.id));
+				},
 			},
 			overrides.root,
 		);
@@ -160,6 +195,46 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	};
 	pi.on("message_start", onMessageStart);
 
+	// Wake any blocked `jobs wait` immediately when an external user/RPC/extension message arrives.
+	// Never return `handled`: the message must continue into pi's normal queue untouched.
+	pi.on("input", () => {
+		remindedRunningKey = undefined;
+		notifyInputWaiters();
+	});
+
+	// Remind the model at most once per running-job set if it tries to end the turn with jobs still
+	// running and no wake already on its way. Uses its own `customType` so `onMessageStart` does not
+	// confuse it with a completion wake.
+	pi.on("agent_before_settle", (event, ctx) => {
+		if (shutDown || !isLive(ctx) || !store) return undefined;
+		if (event.outcome !== "completed") return undefined;
+		if (ctx.hasPendingMessages()) return undefined;
+		const running = store.running();
+		if (running.length === 0) {
+			remindedRunningKey = undefined;
+			return undefined;
+		}
+		if (store.pendingWakeCount() > 0) return undefined;
+		const key = running
+			.map((job) => job.id)
+			.sort()
+			.join(",");
+		if (key === remindedRunningKey) return undefined;
+		remindedRunningKey = key;
+		return {
+			continue: true,
+			entries: [
+				{
+					type: "custom_message",
+					customType: "jobkeeper-reminder",
+					display: true,
+					content: settleReminderText(running),
+					details: { ids: running.map((job) => job.id) },
+				},
+			],
+		};
+	});
+
 	/**
 	 * Enforce the default and cap on every shell call, in **every** mode.
 	 *
@@ -189,6 +264,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	pi.on("session_start", async (_event, ctx) => {
 		ctxRef = ctx;
 		shutDown = false;
+		remindedRunningKey = undefined;
 		// pi binds getSettings after the factory returns. Read it before branching on the mode,
 		// since print and JSON use the same timeout guard as interactive sessions.
 		const settings = pi.getSettings() as Record<string, unknown>;
@@ -275,7 +351,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 				// lines did not work: a 220-job session still produced 64 polling loops and 22 `sleep N;
 				// tail …` commands while the prompt said both things. An instruction to *do* something
 				// beats a prohibition when the model is about to invent a way to wait.
-				"When you need to wait, call `jobs` with `action: \"wait\"`. It returns at once and ends the turn; the wake brings you back. Do not poll with tail/grep/sleep, and do not re-run the command.",
+				"When you need to wait, call `jobs` with `action: \"wait\"`. It stays open as a normal tool call until a job finishes or a new message arrives. Do not poll with tail/grep/sleep, and do not re-run the command.",
 			],
 			async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
 				ctxRef = ctx;
@@ -360,14 +436,14 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 			description:
 				"Background jobs started by bash or powershell in this session. " +
 				"`list` shows them (running + the most recent finished), `log` reads one job's output for inspection, " +
-				"`kill` stops one that is still running. `wait` ends your turn and lets the next job " +
-				"completion wake you. It cannot start commands.",
+				"`kill` stops one that is still running. `wait` blocks cleanly as a tool call until a job finishes " +
+				"or an incoming message interrupts it (it returns at once if nothing is running). It cannot start commands.",
 			promptSnippet: "Inspect, kill, or wait on background shell jobs",
 			promptGuidelines: [
-				'If all you need is a job completion, call `jobs` with `action: "wait"` by itself. It ends the turn and the next completion wakes you.',
+				'If all you need is a job completion, call `jobs` with `action: "wait"` by itself. It waits cleanly without polling and returns immediately if a message arrives or nothing is running.',
 				"Use `jobs log` when you need specific output to decide what to do, such as checking readiness or diagnosing a stall.",
 				"`jobs list` skips older finished jobs by default; `all: true` shows them. Calling `list` twice teaches nothing new.",
-				"`jobs kill` is for a job that is wrong or no longer wanted. Killing one you are waiting for is not faster than the wake.",
+				"`jobs kill` is for a job that is wrong or no longer wanted. Killing one you are waiting for is not faster than waiting.",
 				"`jobs kill` with `force: true` also kills what the command left behind (`nohup … &` servers).",
 			],
 			parameters: Type.Object({
@@ -375,12 +451,18 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					[Type.Literal("list"), Type.Literal("log"), Type.Literal("kill"), Type.Literal("wait")],
 					{
 						description:
-							'"list" the jobs, "log" the tail of one, "kill" a running one, "wait" end this turn until a job finishes or the user speaks.',
+							'"list" the jobs, "log" the tail of one, "kill" a running one, "wait" until a job finishes or a new message arrives.',
 					},
 				),
 				id: Type.Optional(Type.String({ description: 'Job id for "log" or "kill", e.g. "job-1".' })),
 				lines: Type.Optional(
 					Type.Number({ description: 'For "log": how many trailing lines. Default 40, max 200.' }),
+				),
+				timeout: Type.Optional(
+					Type.Number({
+						description:
+							'For "wait": optional max seconds before returning early with still-running jobs (never kills them).',
+					}),
 				),
 				force: Type.Optional(
 					Type.Boolean({
@@ -395,7 +477,8 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 					}),
 				),
 			}),
-			async execute(_toolCallId, params) {
+			async execute(_toolCallId, params, signal, onUpdate, ctx) {
+				ctxRef = ctx;
 				// Every branch returns one result shape; a tool's details type must be a single type.
 				if (params.action === "list") {
 					const result: JobsResult = {
@@ -411,22 +494,23 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 				}
 
 				if (params.action === "wait") {
-					const running = s.running();
-					// A completion inside the coalesce window, or one already handed to pi and still waiting
-					// to be drained into this turn, is about to arrive on its own. Saying "nothing will wake
-					// you" there would be a lie the model could act on — measured, 30 of 73 waits in
-					// session <session-id> were followed by a wake within 3 ms.
-					const pending = s.pendingWakeCount();
-					const survivors = s.survivorJobs().map((job) => ({ id: job.id, count: job.survivors?.length ?? 0 }));
+					const timeoutMs =
+						typeof params.timeout === "number" && Number.isFinite(params.timeout) && params.timeout > 0
+							? params.timeout * 1000
+							: undefined;
+					const outcome = await waitForJobs(s, ctx, signal, {
+						timeoutMs,
+						subscribeInput,
+						onUpdate: (text) => {
+							onUpdate?.({
+								content: [{ type: "text", text }],
+								details: { action: "wait", id: "" },
+							});
+						},
+					});
 					const result: JobsResult = {
-						content: [{ type: "text", text: waitText(running, pending, survivors) }],
+						content: [{ type: "text", text: outcome.text }],
 						details: { action: "wait", id: "" },
-						// `terminate` is only honest when something is actually going to wake the model.
-						// Ending the turn with nothing in flight leaves the session idle with no reply —
-						// session 01a27e88 stopped exactly this way after job-17 had timed out and left an
-						// unmonitored survivor. With nothing to wait for, let the model see the result and
-						// respond instead of silently cutting the turn off.
-						terminate: waitTerminates(running.length, pending),
 					};
 					return result;
 				}
@@ -493,7 +577,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 							: "(no output)";
 				const output = [head, `log: ${shellReadablePath(s.logPath(id))}${survivors}`];
 				if (record.state === "running") {
-					output.push('If you only need completion, call `jobs` with `action: "wait"` by itself. The next completion wakes you.');
+					output.push('If you only need completion, call `jobs` with `action: "wait"` by itself.');
 				}
 				output.push(body);
 				const result: JobsResult = {
@@ -513,32 +597,200 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 	pi.on("session_shutdown", async () => {
 		// A session shutdown must not leave a job writing to the repo. This is the one place where
 		// killing is right: the process is going away, so nothing could ever report the outcome.
+		shutDown = true;
+		remindedRunningKey = undefined;
+		notifyInputWaiters();
 		const s = store;
 		if (s) {
 			await s.shutdown();
 			s.clearFiles();
 		}
 		status.clearAll();
-		shutDown = true;
 	});
 }
 
+const DEFAULT_WAIT_POLL_MS = 200;
+const DEFAULT_WAIT_PROGRESS_MS = 10_000;
+
 /**
- * `jobs wait` may only end the turn when a wake is guaranteed to bring the model back: a running
- * job, or a completion already on its way. With neither, `terminate: true` ends the run without a
- * reply and the session sits idle until the user speaks — the silent stop on session 01a27e88.
+ * Block cleanly as a normal tool call until one of:
+ *   1. a job completion batch flushes (claimed directly — never double-sent as a steer),
+ *   2. an external message enters the queue (`subscribeInput` or `hasPendingMessages()`),
+ *   3. `signal` aborts (Esc) — never kills running background jobs,
+ *   4. the optional `timeoutMs` elapses.
+ *
+ * Returns immediately if nothing is running/coalescing/scanning, so it cannot deadlock. Keeping
+ * `jobs wait` open as an active tool call means orchestrators (Herdr, Paseo, RPC hosts) see Pi as
+ * `working` while it waits instead of mistaking a turn yield for task completion.
+ */
+export function waitForJobs(
+	store: JobStore,
+	ctx?: { hasPendingMessages?: () => boolean },
+	signal?: AbortSignal,
+	options: WaitForJobsOptions & {
+		subscribeInput?: (listener: () => void) => () => void;
+		onUpdate?: (text: string) => void;
+	} = {},
+): Promise<WaitOutcome> {
+	const immediate = immediateWaitOutcome(store, ctx, signal);
+	if (immediate) return Promise.resolve(immediate);
+
+	const startedAt = Date.now();
+	const pollMs = Math.max(20, options.pollMs ?? DEFAULT_WAIT_POLL_MS);
+	const progressMs = Math.max(50, options.progressMs ?? DEFAULT_WAIT_PROGRESS_MS);
+
+	return new Promise<WaitOutcome>((resolve) => {
+		let settled = false;
+		let pollTimer: NodeJS.Timeout | undefined;
+		let progressTimer: NodeJS.Timeout | undefined;
+		let timeoutTimer: NodeJS.Timeout | undefined;
+		let unsubWake: (() => void) | undefined;
+		let unsubInput: (() => void) | undefined;
+
+		const onAbort = () => {
+			finish({ reason: "aborted", text: interruptedWaitText("cancelled", store.running()) });
+		};
+
+		const finish = (outcome: WaitOutcome) => {
+			if (settled) return;
+			settled = true;
+			if (pollTimer) clearInterval(pollTimer);
+			if (progressTimer) clearInterval(progressTimer);
+			if (timeoutTimer) clearTimeout(timeoutTimer);
+			signal?.removeEventListener("abort", onAbort);
+			unsubWake?.();
+			unsubInput?.();
+			resolve(outcome);
+		};
+
+		unsubWake = store.claimNextWake((delivery) => {
+			finish({
+				reason: "job",
+				text: delivery.text,
+				ids: delivery.records.map((record) => record.id),
+			});
+		});
+
+		unsubInput = options.subscribeInput?.(() => {
+			finish({ reason: "input", text: interruptedWaitText("message", store.running()) });
+		});
+
+		signal?.addEventListener("abort", onAbort, { once: true });
+
+		// Re-check after subscribing to close any race between the fast-path check and registration.
+		const afterSubscribe = immediateWaitOutcome(store, ctx, signal);
+		if (afterSubscribe) {
+			finish(afterSubscribe);
+			return;
+		}
+
+		// Low-overhead memory check as a fallback when a queued message bypasses the `input` hook.
+		if (ctx?.hasPendingMessages) {
+			pollTimer = setInterval(() => {
+				if (ctx.hasPendingMessages?.()) {
+					finish({ reason: "input", text: interruptedWaitText("message", store.running()) });
+				}
+			}, pollMs);
+			pollTimer.unref?.();
+		}
+
+		if (options.onUpdate) {
+			progressTimer = setInterval(() => {
+				const running = store.running();
+				const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+				const label = running.length > 0 ? running.map((job) => job.id).join(", ") : "pending completion";
+				options.onUpdate?.(`Waiting on ${label} (${elapsed}s)…`);
+			}, progressMs);
+			progressTimer.unref?.();
+		}
+
+		if (options.timeoutMs && options.timeoutMs > 0) {
+			const seconds = Math.round(options.timeoutMs / 1000);
+			timeoutTimer = setTimeout(() => {
+				finish({ reason: "timeout", text: interruptedWaitText("timeout", store.running(), seconds) });
+			}, options.timeoutMs);
+			timeoutTimer.unref?.();
+		}
+	});
+}
+
+function immediateWaitOutcome(
+	store: JobStore,
+	ctx?: { hasPendingMessages?: () => boolean },
+	signal?: AbortSignal,
+): WaitOutcome | undefined {
+	const running = store.running();
+	const coalescing = store.coalescingWakeCount();
+	const scanning = store.scansInFlightCount();
+	const inFlight = store.inFlightWakeCount();
+
+	if (running.length === 0 && coalescing === 0 && scanning === 0) {
+		if (inFlight > 0) {
+			return { reason: "wake_in_flight", text: waitText([], inFlight) };
+		}
+		const survivors = store.survivorJobs().map((job) => ({ id: job.id, count: job.survivors?.length ?? 0 }));
+		return { reason: "idle", text: waitText([], 0, survivors) };
+	}
+	if (signal?.aborted) {
+		return { reason: "aborted", text: interruptedWaitText("cancelled", running) };
+	}
+	if (ctx?.hasPendingMessages?.()) {
+		return { reason: "input", text: interruptedWaitText("message", running) };
+	}
+	return undefined;
+}
+
+/**
+ * Legacy helper kept for pure-state honesty checks: whether a wait has work in flight that could
+ * actually wake the caller.
  */
 export function waitTerminates(runningCount: number, pendingWakes: number): boolean {
 	return runningCount > 0 || pendingWakes > 0;
 }
 
+/** Honest text when `jobs wait` returns early without a job completion. */
+export function interruptedWaitText(
+	reason: "message" | "cancelled" | "timeout",
+	running: readonly { id: string; command: string }[],
+	timeoutSeconds?: number,
+): string {
+	const head =
+		reason === "message"
+			? "Wait interrupted by an incoming message."
+			: reason === "cancelled"
+				? "Wait cancelled."
+				: `Wait timed out after ${timeoutSeconds ?? 0}s.`;
+	if (running.length === 0) {
+		return `${head} A completion may be finishing up; check the next message or \`jobs list\`.`;
+	}
+	const list = running
+		.map((job) => `- ${job.id} (${job.command.replace(/\s+/g, " ").slice(0, 70)})`)
+		.join("\n");
+	const next =
+		reason === "message"
+			? "Handle the incoming message first. Do not kill these jobs unless requested; call `jobs wait` again if you still need them."
+			: reason === "cancelled"
+				? "Running jobs were not killed. Call `jobs wait` again when you want to wait, or `jobs kill` to stop one."
+				: "Running jobs were not killed. Call `jobs wait` again to keep waiting, inspect with `jobs log`, or stop one with `jobs kill`.";
+	return [head, `Still running (${running.length}):`, list, next].join("\n");
+}
+
+/** One-shot reminder injected via `agent_before_settle` when the turn tries to end with live jobs. */
+export function settleReminderText(running: readonly { id: string; command: string }[]): string {
+	const list = running
+		.map((job) => `- ${job.id} (${job.command.replace(/\s+/g, " ").slice(0, 70)})`)
+		.join("\n");
+	return [
+		`Reminder: ${running.length === 1 ? "1 background job is" : `${running.length} background jobs are`} still running:`,
+		list,
+		'If you need completion before finishing, call `jobs` with `action: "wait"`.',
+		"If they are intentional long-lived servers (or you already reported everything needed), you may end the turn now — this reminder will not repeat for the same job set.",
+	].join("\n");
+}
+
 /**
- * What `jobs wait` says.
- *
- * It has to do two jobs at once. It must be a *complete* answer so the model does not follow it
- * with another tool call (which would undo the point), and it must not imply it waited for
- * anything — nothing was awaited. Saying "nothing will wake you except the user" when nothing is
- * running is not pedantry: otherwise the model believes it is waiting and burns a turn discovering it is not.
+ * What `jobs wait` says when returning without blocking (idle, or a wake already in flight) or
+ * describing the waiting state.
  */
 export function waitText(
 	running: readonly { id: string; command: string }[],
@@ -549,7 +801,7 @@ export function waitText(
 		if (pendingWakes > 0) {
 			return [
 				`${pendingWakes === 1 ? "One job has" : `${pendingWakes} jobs have`} already finished and its wake is on its way.`,
-				"Do not sleep or poll. This turn ends here.",
+				"Do not sleep or poll; it arrives right after this tool call.",
 			].join("\n");
 		}
 		const lines = ["No running jobs; nothing will wake you except the user."];
@@ -570,7 +822,7 @@ export function waitText(
 	return [
 		`Waiting. ${running.length === 1 ? "1 job is" : `${running.length} jobs are`} running:`,
 		list,
-		"Wake on: any job finishing, or the user speaking.",
-		"Nothing more is needed from you: do not call another tool, do not sleep, do not poll. This turn ends here.",
+		"Wake on: any job finishing, or an incoming message.",
+		"Nothing more is needed from you: do not call another tool, do not sleep, do not poll.",
 	].join("\n");
 }

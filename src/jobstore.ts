@@ -122,6 +122,11 @@ export interface AdoptInput {
 	initialOutput?: string;
 }
 
+export interface WakeDelivery {
+	records: readonly JobRecord[];
+	text: string;
+}
+
 export interface StoreDeps {
 	/**
 	 * Sends one or more completions to the model. Must use `deliverAs: "steer"`.
@@ -143,6 +148,8 @@ export interface StoreDeps {
 	log?(message: string): void;
 	/** A command became a background job (after the grace handoff). */
 	onJobStarted?(record: JobRecord): void;
+	/** A completion batch was handed directly to an active `jobs wait` caller instead of `wake()`. */
+	onWakeClaimed?(records: readonly JobRecord[]): void;
 	/** Workspace-wide forward declaration comment for the test seam. */
 }
 
@@ -334,6 +341,8 @@ export class JobStore {
 	 * "job finished" is ask whether the thing it started is still holding a port.
 	 */
 	private scansInFlight = 0;
+	/** Active `jobs wait` callers that claim the next flushed completion batch directly. */
+	private readonly waiters = new Set<(delivery: WakeDelivery) => void>();
 	private readonly deps: StoreDeps;
 	private readonly root: string;
 	private readonly coalesceMs: number;
@@ -619,16 +628,38 @@ export class JobStore {
 		const batch = this.pendingWakes;
 		this.pendingWakes = [];
 		if (batch.length === 0) return 0;
-		// Persist before sending, so a reload in between cannot re-report. This is the same ordering
-		// the per-job path always had; only the moment moved, from the job's exit to the delivery.
+		// Persist before sending or handing to a waiter, so a reload in between cannot re-report.
+		// This is the same ordering the per-job path always had; only the moment moved, from the
+		// job's exit to the delivery.
 		for (const record of batch) {
 			record.delivered = true;
 			this.persist(record);
 		}
+		const text = this.wakeText(batch);
+		if (this.waiters.size > 0) {
+			// A `jobs wait` call is blocked right now: hand it the batch directly as its tool result
+			// instead of also sending a `custom_message` steer (which would double-report).
+			const listeners = [...this.waiters];
+			this.waiters.clear();
+			this.deps.onWakeClaimed?.(batch);
+			for (const listener of listeners) listener({ records: batch, text });
+			return batch.length;
+		}
 		// One message, however many jobs it names: the in-flight counter tracks messages because that is
 		// what `message_start` reports, and one message is what a queued steer becomes.
-		if (this.deps.wake(batch, this.wakeText(batch))) this.wakesInFlight++;
+		if (this.deps.wake(batch, text)) this.wakesInFlight++;
 		return batch.length;
+	}
+
+	/**
+	 * Register a listener that claims the next flushed completion batch directly instead of letting
+	 * `deps.wake` send a separate `custom_message` steer. Returns an unsubscribe function.
+	 */
+	claimNextWake(onWake: (delivery: WakeDelivery) => void): () => void {
+		this.waiters.add(onWake);
+		return () => {
+			this.waiters.delete(onWake);
+		};
 	}
 
 	/** One queued wake has become a message in the transcript. */
@@ -879,6 +910,21 @@ export class JobStore {
 	 */
 	survivorJobs(): JobRecord[] {
 		return [...this.jobs.values()].filter((job) => (job.survivors?.length ?? 0) > 0);
+	}
+
+	/** Completions currently held in the coalesce window (not yet handed to pi or a waiter). */
+	coalescingWakeCount(): number {
+		return this.pendingWakes.length;
+	}
+
+	/** Completions already handed to pi as a steer whose `message_start` has not landed yet. */
+	inFlightWakeCount(): number {
+		return this.wakesInFlight;
+	}
+
+	/** Orphan scans still running for recently exited jobs. */
+	scansInFlightCount(): number {
+		return this.scansInFlight;
 	}
 
 	/**

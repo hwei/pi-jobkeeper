@@ -14,7 +14,14 @@
 
 import { createJobkeeperOperations } from "../src/operations.ts";
 import { JobStore, WAKE_COALESCE_MS, DEFAULT_LIST_LIMIT } from "../src/jobstore.ts";
-import { waitTerminates, waitText } from "../src/index.ts";
+import {
+	interruptedWaitText,
+	settleReminderText,
+	waitForJobs,
+	waitTerminates,
+	waitText,
+} from "../src/index.ts";
+import jobkeeperExtension from "../src/index.ts";
 import { applyTimeoutPolicyToCall, resolveTimeoutPolicy } from "../src/timeout.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -380,6 +387,190 @@ console.log("\n16. a wake that was never delivered does not count as in flight")
 	await new Promise((r) => setTimeout(r, 400));
 	check("nothing is running", store.running().length === 0);
 	check("a refused delivery leaves nothing in flight", store.pendingWakeCount() === 0, `got ${store.pendingWakeCount()}`);
+	rmSync(root, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 17. blocking preemptible `jobs wait`
+
+console.log("\n17. blocking preemptible waitForJobs delivers directly without double-wake");
+{
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const woke: string[] = [];
+	const claimed: string[][] = [];
+	const store = new JobStore(
+		{
+			sessionId: () => "blockwait",
+			wake: (_r, t) => woke.push(t) > 0,
+			onWakeClaimed: (records) => claimed.push(records.map((r) => r.id)),
+			log: () => {},
+		},
+		root,
+		{ coalesceMs: 120 },
+	);
+
+	// 17a. Idle fast-path returns immediately.
+	const idleStart = Date.now();
+	const idle = await waitForJobs(store);
+	check("idle wait returns immediately", idle.reason === "idle" && Date.now() - idleStart < 200, JSON.stringify(idle));
+	check("idle wait says nothing will wake you", /nothing will wake you except the user/i.test(idle.text), idle.text);
+
+	// 17b. Running job completes while blocked -> claimed directly, wake() NOT called.
+	const ops = createJobkeeperOperations({ store, graceMs: 100 } as never);
+	await ops.exec("echo WAIT-OK; sleep 0.4", process.cwd(), { onData: () => {} });
+	const updates: string[] = [];
+	const result = await waitForJobs(store, undefined, undefined, {
+		progressMs: 120,
+		onUpdate: (text) => updates.push(text),
+	});
+	check("wait returns the job completion directly", result.reason === "job" && (result.ids?.includes("job-1") ?? false), JSON.stringify(result));
+	check("completion text contains job output", result.text.includes("WAIT-OK"), result.text);
+	check("no duplicate steer wake was sent", woke.length === 0, `woke=${woke.length}`);
+	check("onWakeClaimed cleared the job", claimed.length === 1 && claimed[0]?.[0] === "job-1", JSON.stringify(claimed));
+	check("no wake remains pending", store.pendingWakeCount() === 0, `pending=${store.pendingWakeCount()}`);
+	check("progress update fired while waiting", updates.length >= 1 && updates[0]!.includes("job-1"), JSON.stringify(updates));
+
+	// 17c. Burst of completions coalesces into one wait result.
+	await Promise.all([
+		ops.exec("sleep 0.5", process.cwd(), { onData: () => {} }),
+		ops.exec("sleep 0.5", process.cwd(), { onData: () => {} }),
+	]);
+	const burst = await waitForJobs(store);
+	check("burst resolves with both jobs in one result", burst.reason === "job" && (burst.ids?.length ?? 0) === 2, JSON.stringify(burst.ids));
+	check("still zero duplicate steer wakes", woke.length === 0, `woke=${woke.length}`);
+
+	// 17d. Incoming message via subscribeInput interrupts immediately without killing job.
+	let fireInput: (() => void) | undefined;
+	await ops.exec("sleep 5", process.cwd(), { onData: () => {} });
+	const inputStart = Date.now();
+	const inputPromise = waitForJobs(store, undefined, undefined, {
+		subscribeInput: (fn) => {
+			fireInput = fn;
+			return () => {
+				fireInput = undefined;
+			};
+		},
+	});
+	setTimeout(() => fireInput?.(), 60);
+	const interrupted = await inputPromise;
+	check("input interrupts wait immediately", interrupted.reason === "input" && Date.now() - inputStart < 500, JSON.stringify(interrupted));
+	check("interrupted wait keeps job running", store.running().length === 1);
+	check("interrupted wait text names running job and warns not to kill", /job-4/.test(interrupted.text) && /Do not kill/i.test(interrupted.text), interrupted.text);
+
+	// 17e. Fallback hasPendingMessages() poll interrupts wait without input hook.
+	let hasPending = false;
+	const pollStart = Date.now();
+	const pollPromise = waitForJobs(store, { hasPendingMessages: () => hasPending }, undefined, { pollMs: 30 });
+	setTimeout(() => {
+		hasPending = true;
+	}, 60);
+	const polled = await pollPromise;
+	check("hasPendingMessages fallback interrupts wait", polled.reason === "input" && Date.now() - pollStart < 500, JSON.stringify(polled));
+	check("fallback interrupt keeps job running", store.running().length === 1);
+
+	// 17f. AbortSignal cancels wait without killing job.
+	const controller = new AbortController();
+	const abortPromise = waitForJobs(store, undefined, controller.signal);
+	setTimeout(() => controller.abort(), 50);
+	const aborted = await abortPromise;
+	check("abort cancels wait cleanly", aborted.reason === "aborted", JSON.stringify(aborted));
+	check("abort does not kill running job", store.running().length === 1);
+	check("abort message mentions jobs were not killed", /not killed/i.test(aborted.text), aborted.text);
+
+	// 17g. Optional timeout returns early without killing job.
+	const timedOut = await waitForJobs(store, undefined, undefined, { timeoutMs: 80 });
+	check("wait timeout returns early", timedOut.reason === "timeout", JSON.stringify(timedOut));
+	check("wait timeout does not kill running job", store.running().length === 1);
+	check("timeout text is clear", /timed out after/i.test(interruptedWaitText("timeout", store.running(), 5)));
+
+	await store.kill("job-4");
+	for (let i = 0; i < 40 && woke.length === 0; i++) await new Promise((r) => setTimeout(r, 50));
+	// 17h. Already-sent in-flight wake returns immediately (no deadlock).
+	check("killed job produced a queued wake when no waiter was attached", woke.length === 1, `woke=${woke.length}`);
+	const inFlightRes = await waitForJobs(store);
+	check("in-flight wake returns immediately without deadlock", inFlightRes.reason === "wake_in_flight", JSON.stringify(inFlightRes));
+	store.markWakeLanded();
+
+	rmSync(root, { recursive: true, force: true });
+}
+
+console.log("\n18. agent_before_settle reminds once per running-job set and wait never sets terminate");
+{
+	const handlers = new Map<string, ((event: any, ctx: any) => any)[]>();
+	const tools = new Map<string, any>();
+	const mockPi = {
+		on(event: string, handler: (event: any, ctx: any) => any) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+		},
+		registerTool(def: any) {
+			tools.set(def.name, def);
+		},
+		getSettings() {
+			return {};
+		},
+		appendEntry() {},
+		sendMessage() {},
+	};
+	const root = mkdtempSync(join(tmpdir(), "jobkeeper-"));
+	const mockCtx = {
+		mode: "rpc",
+		cwd: process.cwd(),
+		sessionManager: { getSessionId: () => "settle-test", getSessionFile: () => undefined },
+		hasPendingMessages: () => false,
+	};
+	jobkeeperExtension(mockPi as any, { root, graceMs: 100 });
+	for (const h of handlers.get("session_start") ?? []) await h({}, mockCtx);
+
+	const bash = tools.get("bash");
+	const jobs = tools.get("jobs");
+	const settle = handlers.get("agent_before_settle")?.[0];
+	const input = handlers.get("input")?.[0];
+	check("extension registered agent_before_settle handler", typeof settle === "function");
+
+	// With no running job, settle does nothing.
+	check("no reminder when idle", settle({ outcome: "completed" }, mockCtx) === undefined);
+
+	// Start a background job.
+	await bash.execute("tc-1", { command: "sleep 5", background: true }, undefined, undefined, mockCtx);
+
+	// Aborted outcome or pending messages never remind.
+	check("no reminder when aborted", settle({ outcome: "aborted" }, mockCtx) === undefined);
+	check(
+		"no reminder when user message is pending",
+		settle({ outcome: "completed" }, { ...mockCtx, hasPendingMessages: () => true }) === undefined,
+	);
+
+	// First completed settle with running job reminds once.
+	const first = settle({ outcome: "completed" }, mockCtx);
+	check("first settle returns continue: true", first?.continue === true, JSON.stringify(first));
+	check(
+		"reminder uses distinct customType so it cannot corrupt wake tracking",
+		first?.entries?.[0]?.customType === "jobkeeper-reminder",
+		JSON.stringify(first),
+	);
+	check(
+		"reminder mentions the running job and wait action",
+		/job-1/.test(first?.entries?.[0]?.content ?? "") && /jobs/.test(settleReminderText([{ id: "job-1", command: "sleep 5" }])),
+		first?.entries?.[0]?.content,
+	);
+
+	// Second settle for the exact same running job set does NOT repeat (no infinite loop).
+	check("second settle for same job set does not loop", settle({ outcome: "completed" }, mockCtx) === undefined);
+
+	// After user speaks (`input`), the guard resets.
+	input?.({}, mockCtx);
+	const afterInput = settle({ outcome: "completed" }, mockCtx);
+	check("after user input, reminder is armed again", afterInput?.continue === true, JSON.stringify(afterInput));
+
+	// Calling `jobs wait` while interrupted by `input` returns cleanly WITHOUT `terminate: true`.
+	const waitPromise = jobs.execute("tc-2", { action: "wait" }, undefined, undefined, mockCtx);
+	setTimeout(() => input?.({}, mockCtx), 40);
+	const waitRes = await waitPromise;
+	check("jobs wait does not set terminate: true", !("terminate" in waitRes) || waitRes.terminate === undefined, JSON.stringify(waitRes));
+	check("jobs wait was interrupted by extension input handler", /interrupted by an incoming message/i.test(waitRes.content[0].text), waitRes.content[0].text);
+
+	for (const h of handlers.get("session_shutdown") ?? []) await h({}, mockCtx);
 	rmSync(root, { recursive: true, force: true });
 }
 

@@ -41,7 +41,8 @@ It **replaces pi's `bash` tool definition** but reuses pi's implementation, swap
 | Several jobs finish together | One coalesced wake (1.5 s window), not one per job |
 | Job exceeds the call's `timeout` | Killed, and the wake names the timeout that fired and the way out |
 | `sleep 100` while a job is running | Refused, with the reason and the handoff stated |
-| Model wants to wait | `jobs` with `action: "wait"`: returns at once, ends the turn, wake does the work |
+| Model wants to wait | `jobs` with `action: "wait"`: blocks cleanly as a tool call until a job finishes or a message arrives (returns at once if nothing is running) |
+| Model forgets to call `wait` | `agent_before_settle` reminds it once per running-job set (never loops) |
 | Model asks for job state | `jobs` tool: `list` (bounded), `log`, `kill`, `wait` |
 | `bash { background: true }` | Handoff immediately, skipping the 5 s grace and the default timeout |
 | `pi -p` / `--mode json` | **Not registered at all.** No bash override, no tools |
@@ -67,7 +68,7 @@ list all                          every job, including old finished ones
 log id=job-1 lines=40             job-1 exited 0 after 15s\nlog: /c/Users/…/job-1.log\n…tail…
 kill id=job-1                     Killed job-1: unverified. …
 kill id=job-1 force=true          …and kills the PIDs it left holding a port
-wait                              Waiting. 2 jobs are running: … Wake on: any job finishing, or the user speaking.
+wait [timeout=N]                  blocks until a job finishes, a message arrives, Esc cancels, or timeout elapses
 ```
 
 `list` is bounded on purpose. Measured on a 220-job session, the model asked once and got 220 lines
@@ -77,11 +78,24 @@ default limit (30) only ever applies to history, and the fold names the flag tha
 `wait` is the one non-action, and it exists because the prompt alone did not work. That same
 session produced 64 polling loops, 22 `sleep N; tail …` commands and exactly one `jobs` call, even
 though the system prompt said "never use `sleep`". Ending a turn without calling a tool does not
-feel like waiting to a model. `wait` gives it a legal, cheap action whose entire effect is "I am
-stopping now": it returns immediately, returns `terminate: true` so the run ends rather than
-inviting another assistant message, and the next job completion starts a fresh turn. With nothing
-running it says so — `No running jobs; nothing will wake you except the user` — rather than
-implying that a wake is coming.
+feel like waiting to a model.
+
+`wait` blocks cleanly as a normal tool call (never setting `terminate: true`), so orchestrators
+such as Herdr, Paseo, and RPC hosts see Pi as `working` instead of mistaking a turn yield for task
+completion. It returns as soon as the first of these happens:
+
+- **A job finishes (or a coalesced burst flushes):** claimed directly as the tool result — no
+  duplicate `custom_message` steer is sent.
+- **An external message arrives** (`input` hook, plus a lightweight `hasPendingMessages()` fallback):
+  returns immediately so the model handles the message first without killing any running jobs.
+- **Esc / `AbortSignal` or optional `timeout`:** returns early without killing running jobs.
+- **Nothing running and no pending wake:** returns immediately (`No running jobs; nothing will wake
+  you except the user`) so it can never deadlock. If a wake is already in flight to pi, it returns
+  immediately and lets that steer land right after.
+
+If the model forgets to call `jobs wait` and tries to end a completed turn with jobs still running
+(and no wake in flight), `agent_before_settle` injects a one-shot reminder (`jobkeeper-reminder`)
+for that running-job set — never looping on intentional long-lived servers.
 
 ### The prompt points at the action, not at the prohibition
 
@@ -232,10 +246,10 @@ bun run tests/compat.ts     # this machine's documented shell traps
 real exit code surviving, the log existing at handoff and containing the whole run, the printed path
 being runnable, and the `jobs` tool's list/log paths plus the reload recovery path.
 
-`wait.ts` pins the control-flow change. `jobs wait` must return `terminate: true` — without it pi
-makes another request with the wait text in context and the model talks instead of stopping — must
-not claim it waited, and must say `nothing will wake you except the user` when nothing is running
-rather than implying a wake is coming.
+`wait.ts` pins the control-flow contract: blocking preemptible `jobs wait` (direct completion with
+no double wake, coalescing, `input` and `hasPendingMessages()` preemption, `AbortSignal` and
+`timeout` without killing jobs, idle/in-flight fast paths), honest survivor reporting, and the
+once-per-job-set `agent_before_settle` reminder. `jobs wait` must never set `terminate: true`.
 
 `survivors.ts` is a heuristic that can kill processes, so most of it asserts the negatives: a
 heredoc XML payload containing `&amp;` is not a backgrounded command, a quoted `&` is not one, a
