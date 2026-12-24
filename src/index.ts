@@ -541,7 +541,7 @@ export default function jobkeeperExtension(pi: ExtensionAPI, overrides: Jobkeepe
 						};
 						return result;
 					}
-					const outcome = await s.kill(id, "killed", params.force === true);
+					const outcome = await s.kill(id, "killed", params.force === true, { notify: false });
 					// Say what was actually observed. "unverified" on Windows means nothing visible survived
 					// but taskkill cannot see a child that re-parented past the shell.
 					const result: JobsResult = {

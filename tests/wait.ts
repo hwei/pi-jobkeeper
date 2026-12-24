@@ -256,6 +256,27 @@ console.log("\n12. an explicit background call skips the grace and the default t
 	check("the job is tracked", store.running().length === 1);
 	await store.kill("job-1");
 
+	// Explicit `jobs kill` is synchronous: a follow-up wake about the same kill only provokes a
+	// redundant model turn (observed in Paseo session 01a2a763). Timeout kills still notify.
+	const killedWakes: string[] = [];
+	const quietRoot = mkdtempSync(join(tmpdir(), "jobkeeper-kill-wake-"));
+	const quietStore = new JobStore(
+		{ sessionId: () => "quietkill", wake: (_jobs, text) => { killedWakes.push(text); return true; }, log: () => {} },
+		quietRoot,
+		{ coalesceMs: 50 },
+	);
+	const quietOps = createJobkeeperOperations({ store: quietStore, graceMs: 5000 } as never);
+	await quietOps.exec("sleep 5", process.cwd(), { background: true, onData: () => {} });
+	await quietStore.kill("job-1", "killed", false, { notify: false });
+	await new Promise((r) => setTimeout(r, 200));
+	check("an explicit kill does not emit a redundant completion wake", killedWakes.length === 0 && quietStore.coalescingWakeCount() === 0, JSON.stringify(killedWakes));
+	check("the explicit kill is persisted as delivered", quietStore.get("job-1")?.delivered === true);
+	await quietOps.exec("sleep 1", process.cwd(), { background: true, onData: () => {} });
+	await quietStore.kill("job-2", "timeout");
+	await new Promise((r) => setTimeout(r, 200));
+	check("a timeout kill still emits a completion wake", killedWakes.length === 1 && /job-2/.test(killedWakes[0] ?? ""), JSON.stringify(killedWakes));
+	rmSync(quietRoot, { recursive: true, force: true });
+
 	// The policy: `background` with no explicit timeout gets none, so a resident server is not killed
 	// at 120 s. An explicit timeout is still honoured.
 	const policy = resolveTimeoutPolicy({});

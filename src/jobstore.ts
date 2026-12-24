@@ -823,7 +823,12 @@ export class JobStore {
 	 * the survivor test is a heuristic on the command line, and a false positive would kill a
 	 * sibling server that the model is still using.
 	 */
-	async kill(id: string, reason: "killed" | "timeout" = "killed", force = false): Promise<KillOutcome> {
+	async kill(
+		id: string,
+		reason: "killed" | "timeout" = "killed",
+		force = false,
+		opts: { notify?: boolean } = {},
+	): Promise<KillOutcome> {
 		const child = this.children.get(id);
 		const record = this.jobs.get(id);
 		if (!record) return { verdict: "unconfirmed", detail: `no job ${id}` };
@@ -846,6 +851,14 @@ export class JobStore {
 		record.killVerdict = outcome.verdict;
 		const survivors = await this.collectSurvivors(record, force);
 		this.finish(id, reason, null, { skipScan: true });
+		if (opts.notify === false) {
+			// An explicit `jobs kill` already returned the verdict synchronously; a follow-up
+			// `[job-N] killed` steer only starts a redundant turn acknowledging it. Persist
+			// `delivered` so a reload inside the coalesce window does not resurrect the wake.
+			this.pendingWakes = this.pendingWakes.filter((job) => job.id !== id);
+			record.delivered = true;
+			this.persist(record);
+		}
 		if (!survivors || survivors.length === 0) return outcome;
 		return {
 			verdict: survivors.length > 0 && force ? "unconfirmed" : outcome.verdict,
